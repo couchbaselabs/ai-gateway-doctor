@@ -982,6 +982,7 @@ function showAdd(show) {
     addForm.reset();
     setGateways([]);
     foundFor = '';
+    lookupSeq += 1; // an answer still on its way belongs to the form as it was
     autoFilled = {};
     $('add-models').hidden = true;
     $('add-find-msg').textContent = FIND_HINT;
@@ -1012,6 +1013,7 @@ function updateAddVisibility() {
 const FIND_HINT = $('add-find-msg').textContent;
 let foundGateways = []; // [{ region, instance, asg }] for the URL or id last looked up
 let foundFor = ''; // lookupKey() of the lookup the list came from
+let lookupSeq = 0; // counts lookups and form resets: an answer to an older one is dropped
 let autoFilled = {}; // field -> the value the last lookup put there
 
 function setGateways(list) {
@@ -1053,6 +1055,10 @@ async function findGateways() {
   const region = typed && typed !== autoFilled.region ? typed : '';
   $('add-find').disabled = true;
   msg.textContent = `Looking for AI gateways in ${region || 'the default regions'}…`;
+  // What this lookup is for. If the URL or tenant id changes, the form is reset or another
+  // lookup starts before the answer comes, the answer is for something else and is dropped.
+  const asked = lookupKey();
+  const seq = (lookupSeq += 1);
   let resp; let data;
   try {
     resp = await fetch('/api/gateways', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, region, tenantId: addForm.elements.tenantId.value.trim() }) });
@@ -1061,6 +1067,12 @@ async function findGateways() {
     data = { error: err.message };
   }
   $('add-find').disabled = false;
+  if (seq !== lookupSeq) return null; // a newer lookup or a reset owns the form now
+  if (lookupKey() !== asked) {
+    setGateways([]);
+    msg.textContent = 'The organization changed while the lookup ran: find its gateways again.';
+    return null;
+  }
   if (!resp?.ok) {
     setGateways([]);
     msg.textContent = data.error || 'the lookup failed';
@@ -1125,6 +1137,8 @@ async function findThroughCapella() {
   }
   $('add-find-cp').disabled = true;
   msg.textContent = 'Signing in to Capella and listing the organization\'s models…';
+  const asked = lookupKey();
+  const seq = (lookupSeq += 1);
   let resp; let data;
   try {
     resp = await fetch('/api/models', {
@@ -1136,6 +1150,13 @@ async function findThroughCapella() {
     data = { error: err.message };
   }
   $('add-find-cp').disabled = false;
+  // The same guard as findGateways: nothing of a stale answer is shown or acted on.
+  if (seq !== lookupSeq) return;
+  if (lookupKey() !== asked) {
+    box.hidden = true;
+    msg.textContent = 'The organization changed while the lookup ran: find its gateways again.';
+    return;
+  }
   if (!resp?.ok) {
     box.hidden = true;
     msg.textContent = data.error || 'the Capella lookup failed';

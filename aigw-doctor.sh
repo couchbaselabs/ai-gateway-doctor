@@ -2207,7 +2207,7 @@ step_list_models() {
 		return 0
 	fi
 	jq -r '.[] | ["   MODEL", (.modelConfig.cloudConfig.region.name // "-"), (.modelConfig.status // "-" | gsub("\\s"; "_")),
-		(.network.endpoint // "-" | if . == "" then "-" elif test("^https?://") then . else "https://" + . end), (.id // .modelConfig.id // "-"),
+		(.network.endpoint // "-" | if . == "" or . == "-" then "-" elif test("^https?://") then . else "https://" + . end), (.id // .modelConfig.id // "-"),
 		(.modelConfig.modelName // .name // "-")] | join(" ")' <<<"$CP_MODELS"
 	pass "control plane: $n model(s) in $CP_ORG; gateway endpoints: $(jq -r '[.[] | select((.network.endpoint // "") != "") |
 		"\(.modelConfig.cloudConfig.region.name // "?") \(.network.endpoint)"] | unique | join(", ") | if . == "" then "none yet" else . end' <<<"$CP_MODELS")"
