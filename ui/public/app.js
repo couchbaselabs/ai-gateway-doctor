@@ -1034,6 +1034,15 @@ function lookupKey() {
 // A found list is for one organization: changing the URL or the tenant id drops it.
 for (const name of ['from', 'tenantId']) {
   addForm.elements[name].addEventListener('input', () => {
+    // A new URL may be another environment: what the last lookup filled in (control plane
+    // URL, tenant id) belongs to the old one and is cleared; a typed value stays.
+    if (name === 'from') {
+      for (const k of ['cpUrl', 'tenantId']) {
+        const field = addForm.elements[k];
+        if (autoFilled[k] && field.value.trim() === autoFilled[k]) field.value = '';
+        autoFilled[k] = '';
+      }
+    }
     if (foundFor && foundFor !== lookupKey()) {
       foundFor = '';
       setGateways([]);
@@ -1143,7 +1152,7 @@ async function findThroughCapella() {
   try {
     resp = await fetch('/api/models', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from, tenantId: f.tenantId.value.trim(), cpUrl: f.cpUrl.value.trim(), cpUser: f.cpUser.value.trim(), cpPassword: f.cpPassword.value }),
+      body: JSON.stringify({ from, tenantId: f.tenantId.value.trim(), cpUrl: f.cpUrl.value.trim(), cpUser: f.cpUser.value.trim(), cpPassword: f.cpPassword.value, insecureTls: f.cpInsecure.checked }),
     });
     data = await resp.json();
   } catch (err) {
@@ -1168,8 +1177,14 @@ async function findThroughCapella() {
     ...data.gateways.map((g) => el('div', {},
       el('strong', {}, `${g.region}: `), g.url || 'no gateway URL yet',
       el('div', {}, g.models.map((m) => (m.status ? `${m.name} (${m.status})` : m.name)).join(', ')))));
-  if (!f.cpUrl.value.trim()) f.cpUrl.value = data.cpUrl;
-  if (!f.tenantId.value.trim()) f.tenantId.value = data.id;
+  // Filled in from the answer, and remembered as filled in: a later change of the URL
+  // clears them again (a typed value is left alone).
+  for (const [name, value] of [['cpUrl', data.cpUrl], ['tenantId', data.id]]) {
+    if (!f[name].value.trim()) {
+      f[name].value = value;
+      autoFilled[name] = value;
+    }
+  }
   // The models say where the gateway runs: look for its instance there.
   const regions = [...new Set(data.gateways.map((g) => g.region))];
   if (regions.length === 1) {

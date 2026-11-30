@@ -78,7 +78,9 @@
 #   --fetch-only           with --from and --check: save the config and stop
 #   --list-models          with --from URL (or --cp-url and --org-id), --cp-user and --check:
 #                          list the organization's models and the gateway endpoint of each
-#                          region from the Capella control plane; needs no AWS and no config
+#                          region from the Capella control plane; needs no AWS and no config.
+#                          The control plane's certificate is verified for this sign-in;
+#                          --cp-insecure accepts an untrusted one (a private sandbox CA)
 #   --list-gateways        with --from and --check: list the tenant's gateways
 #                          (GATEWAY <region> <instance> <ASG> lines) and stop
 #   --install-build URL    replace the ai-gateway binary on the sandbox gateway with a build, to
@@ -216,6 +218,7 @@ CONFIG_DIR="${CONFIG_DIR:-$HOME/.aigw-doctor/configs}"
 FETCH_ONLY=false
 LIST_GATEWAYS=false
 LIST_MODELS=false
+CP_INSECURE=false
 BUILD_URL=""
 BUILD_ARCH="arm64"
 BUILD_BUCKET=""
@@ -276,6 +279,7 @@ while [[ $# -gt 0 ]]; do
 	--fetch-only) FETCH_ONLY=true ;;
 	--list-gateways) LIST_GATEWAYS=true ;;
 	--list-models) LIST_MODELS=true ;;
+	--cp-insecure) CP_INSECURE=true ;;
 	--install-build) BUILD_URL="$2"; shift ;;
 	--build-arch) BUILD_ARCH="$2"; shift ;;
 	--build-bucket) BUILD_BUCKET="$2"; shift ;;
@@ -633,13 +637,13 @@ fi
 
 step_aws() {
 	step "0. AWS credentials"
-	# Bounded, like the gateway search: an STS endpoint that does not answer fails within
-	# seconds. Without --region, a --from lookup also asks through its search regions, so the
+	# Bounded, like the gateway search: an STS endpoint that does not answer costs at most 15
+	# seconds (one attempt), so the lookup's own time limit is not used up before the search. Without --region, a --from lookup also asks through its search regions, so the
 	# search does not depend on one endpoint.
 	local r regions="$REGION" ok=false
 	if $FETCH && ! $REGION_SET; then regions="$FETCH_REGIONS $REGION"; fi
 	for r in $regions; do
-		if CALLER=$(AWS_MAX_ATTEMPTS=2 run check aws sts get-caller-identity --region "$r" --cli-connect-timeout 10 --cli-read-timeout 30 --query Arn --output text); then
+		if CALLER=$(AWS_MAX_ATTEMPTS=1 run check aws sts get-caller-identity --region "$r" --cli-connect-timeout 10 --cli-read-timeout 15 --query Arn --output text); then
 			ok=true
 			break
 		fi
@@ -2121,7 +2125,7 @@ cp_resolve() {
 # cp_session: a control plane session JWT in CP_SESSION: the one in CP_JWT, else a login as
 # --cp-user (POST /sessions). Done once per run. Returns 1 when there is no session.
 cp_session() {
-	local code
+	local code rc
 	[[ -z "$CP_SESSION" ]] || return 0
 	if [[ -n "${CP_JWT:-}" ]]; then
 		CP_SESSION="${CP_JWT#Bearer }"
@@ -2140,15 +2144,19 @@ cp_session() {
 			return 1
 		fi
 	fi
-	printf '   %s[check] $ curl -sk -X POST %s/sessions -H %s%s\n' "$DIM" "$CP_URL" \
+	cp_tls
+	printf '   %s[check] $ curl -s%s -X POST %s/sessions -H %s%s\n' "$DIM" "${CP_K#-}" "$CP_URL" \
 		"'Authorization: Basic <redacted>'" "$RST" | show check
 	allowed check || return 0
 	resp_init
-	code=$(curl -sk --max-time 30 -K <(basic_config "$CP_USER:$CP_PASSWORD") -o "$RESP_FILE" \
+	code=$(curl -s ${CP_K:+"$CP_K"} --max-time 30 -K <(basic_config "$CP_USER:$CP_PASSWORD") -o "$RESP_FILE" \
 		-w '%{http_code}' -X POST "$CP_URL/sessions")
+	rc=$?
 	CP_SESSION=$(jq -r '.jwt // empty' "$RESP_FILE" 2>/dev/null)
 	: >"$RESP_FILE"
-	if [[ "$code" == 000 ]]; then
+	if [[ "$code" == 000 ]] && cp_cert_refused "$rc"; then
+		return 1
+	elif [[ "$code" == 000 ]]; then
 		fail "control plane: cannot reach $CP_URL (check --cp-url)"
 		hint "check the URL and that your network or VPN can reach the sandbox"
 		return 1
@@ -2163,19 +2171,38 @@ cp_session() {
 	info "logged in to $CP_URL as $CP_USER"
 }
 
+# cp_tls: set CP_K, the curl option for the control plane's certificate. The lookup that
+# signs in only to list models (--list-models) verifies it, so the password is not handed
+# to an impersonated API; --cp-insecure accepts an untrusted certificate.
+CP_K="-k"
+cp_tls() { if $LIST_MODELS && ! $CP_INSECURE; then CP_K=""; else CP_K="-k"; fi; }
+# cp_cert_refused CURL_EXIT: after a request that got no answer, FAIL and return 0 when the
+# reason was the certificate (curl exit 35, 51, 60 or 77).
+cp_cert_refused() {
+	[[ -z "$CP_K" ]] || return 1
+	case "$1" in 35 | 51 | 60 | 77) ;; *) return 1 ;; esac
+	fail "control plane: the certificate of $CP_URL is not trusted, so nothing was sent to it"
+	hint "check the URL; if this sandbox uses a private certificate, pass --cp-insecure (in the UI: tick the box next to the password)"
+	return 0
+}
+
 # cp_models ORG JWT: the organization's language models from the control plane, as a JSON
 # array in CP_MODELS. Returns 1 (after a FAIL) when they cannot be listed.
 CP_MODELS="[]"
 cp_models() {
-	local org="$1" jwt="$2" code page=1 last=1 all="[]"
-	printf '   %s[check] $ curl -sk %s/v2/organizations/%s/languagemodels?page=1\&perPage=100 -H %s%s\n' \
-		"$DIM" "$CP_URL" "$org" "'Authorization: Bearer <session jwt>'" "$RST" | show check
+	local org="$1" jwt="$2" code rc page=1 last=1 all="[]"
+	cp_tls
+	printf '   %s[check] $ curl -s%s %s/v2/organizations/%s/languagemodels?page=1\&perPage=100 -H %s%s\n' \
+		"$DIM" "${CP_K#-}" "$CP_URL" "$org" "'Authorization: Bearer <session jwt>'" "$RST" | show check
 	allowed check || return 0
 	resp_init
 	while ((page <= last && page <= 50)); do
-		code=$(curl -sk --max-time 30 -K <(bearer_config "$jwt") -o "$RESP_FILE" -w '%{http_code}' \
+		code=$(curl -s ${CP_K:+"$CP_K"} --max-time 30 -K <(bearer_config "$jwt") -o "$RESP_FILE" -w '%{http_code}' \
 			"$CP_URL/v2/organizations/$org/languagemodels?page=$page&perPage=100")
-		if [[ "$code" != 200 ]]; then
+		rc=$?
+		if [[ "$code" == 000 ]] && cp_cert_refused "$rc"; then
+			return 1
+		elif [[ "$code" != 200 ]]; then
 			fail "control plane: listing language models in org $org returned HTTP $code: $(resp_error)"
 			hint "HTTP 403/404: the org id may be wrong; pass --org-id <the UUID after /organizations/ in the console URL>"
 			return 1

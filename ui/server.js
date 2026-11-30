@@ -324,7 +324,11 @@ async function findGateways(body) {
   const from = fromParts(body.from, body.tenantId);
   const region = String(body.region || '').trim();
   if (region && !OPTIONS.region[1].test(region)) throw new Error(`invalid region: ${region}`);
-  const { ok, lines } = await doctor(['--from', from.arg, '--check', '--list-gateways', ...(region ? ['--region', region] : [])], 90000);
+  // Time for both stages in every region asked: the credential check (up to 15 s a region,
+  // one after the other) and the search (regions in parallel, up to about a minute), so a
+  // region that does not answer is reported as unsearched and the others are still returned.
+  const nRegions = region ? 1 : defaultFetchRegions().length;
+  const { ok, lines } = await doctor(['--from', from.arg, '--check', '--list-gateways', ...(region ? ['--region', region] : [])], 90000 + 20000 * nRegions);
   if (!ok) throw doctorError(lines, 'the gateway lookup');
   // GATEWAY <region> <instance> <ASG> [<public DNS> <private IP> <type> <launch time>], "-" where there is none.
   const gateways = lines.flatMap((l) => {
@@ -366,7 +370,10 @@ async function findModels(body) {
     throw new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`);
   }
   if (!OPTIONS.cpUser[1].test(user)) throw new Error('the Capella login must be an email address');
-  const { ok, lines } = await doctor(['--list-models', '--check', '--cp-url', cpUrl, '--org-id', from.id, '--cp-user', user], 90000, { CP_PASSWORD: password });
+  // The control plane's certificate is verified before the password is sent, unless the
+  // form says this sandbox has an untrusted (private) certificate.
+  const args = ['--list-models', '--check', '--cp-url', cpUrl, '--org-id', from.id, '--cp-user', user, ...(body.insecureTls === true ? ['--cp-insecure'] : [])];
+  const { ok, lines } = await doctor(args, 90000, { CP_PASSWORD: password });
   if (!ok) throw doctorError(lines, 'the Capella lookup');
   // MODEL <region> <status> <endpoint> <id> <name>, "-" where there is none.
   const models = lines.flatMap((l) => {

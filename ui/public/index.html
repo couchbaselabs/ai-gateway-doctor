@@ -64,6 +64,8 @@
               <label>Capella password
                 <input type="password" name="cpPassword" autocomplete="off" placeholder="not saved; empty uses CP_PASSWORD from .env">
               </label>
+              <label class="check-inline" title="By default the control plane's certificate is verified before the password is sent. Tick this only for a sandbox whose control plane has a private certificate.">
+                <input type="checkbox" name="cpInsecure"> Accept an untrusted certificate</label>
             </div>
             <div class="hint" id="add-models" hidden></div>
             <p class="hint" id="add-find-msg">Finds the organization's AI gateways in the Region below (the default regions when it is empty: us-east-1 and us-east-2, unless AIGW_FETCH_REGIONS names others) with this machine's AWS
