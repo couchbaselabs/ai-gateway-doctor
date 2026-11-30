@@ -78,6 +78,7 @@ const ENV_FIELDS = {
   CB_INSTANCE: 'cbInstance',
   MODELS: 'models',
   THRESHOLD: 'threshold',
+  EMBEDDING_DIMENSIONS: 'embeddingDimensions',
   API_KEY_FILE: 'apiKeyFile',
   API_KEY_SOURCE: 'keySource',
   SCOPE: 'scope',
@@ -1242,7 +1243,7 @@ async function preparePlayground(body) {
   // "dimensions" is sent only when the form gives one (embeddings requests).
   const dimensions = String(body.dimensions ?? '').trim();
   if (dimensions && !/^[1-9]\d{0,4}$/.test(dimensions)) throw new Error('Dimensions must be a whole number from 1 to 99999');
-  if (embedding && !type && dimensions) payload.dimensions = Number(dimensions);
+  if (embedding && type !== 'moderations' && dimensions) payload.dimensions = Number(dimensions); // single requests and batch lines
   const stream = body.stream === true && !embedding && !type; // only chat is streamed
   if (type === 'moderations') {
     // A Bedrock deployment is named by X-cb-model-ref (its id); "model" names a guardrail

@@ -2577,7 +2577,7 @@ burst_config() {
 # Retry-After header. The gateway's bucket holds a burst of RPM/6 requests (at least 1) and
 # refills at RPM/60 a second, so the burst is that plus two seconds of refill, plus 5.
 probe_burst() {
-	local model="$1" kind="$2" rpm="$3" burst n path body dir codes ok limited good ra other f hdr bp bc bt unmetered=0 btokens=0
+	local model="$1" kind="$2" rpm="$3" burst n path body dir codes ok limited good ra other f hdr bp bc bt unmetered=0 btokens=0 blen wrongdims=0 wronglen=""
 	burst=$((rpm / 6))
 	((burst < 1)) && burst=1
 	n=$((burst + rpm / 30 + 5))
@@ -2632,9 +2632,18 @@ probe_burst() {
 		read -r bp bc bt <<<"$(resp_usage "$f")"
 		printf '%s\t%s\t-\t%s\t%s\t%s\n' "$model" "$path" "$bp" "$bc" "$bt" >>"$USAGE_LOG"
 		if [[ "$bp" == - || "$bp" -le 0 ]]; then unmetered=$((unmetered + 1)); else btokens=$((btokens + bp)); fi
+		# With --embedding-dimensions every answered embeddings request must have that size.
+		if [[ -n "$EMBED_DIMS" && "$path" == /v1/embeddings ]]; then
+			blen=$(jq '.data[0].embedding | length' "$f" 2>/dev/null)
+			[[ "$blen" == "$EMBED_DIMS" ]] || { wrongdims=$((wrongdims + 1)); wronglen="${blen:-no}"; }
+		fi
 	done
 	info "burst of $n: $ok answered ($btokens prompt tokens reported), $limited refused by the rate limit${other:+, $other}"
 	rm -rf "$dir"
+	if ((wrongdims > 0)); then
+		fail "inference: $model: $wrongdims of the $ok answered burst request(s) did not return $EMBED_DIMS dimensions (one returned $wronglen)"
+		hint "\"dimensions\" did not reach the model on those requests: with several gateway instances, check that all run the same build"
+	fi
 	if ((unmetered > 0)); then
 		fail "inference: $model: $unmetered of the $ok answered burst request(s) carried no prompt token usage"
 		hint "the gateway counts tokens, spend and the usage shown in Capella from this, so those requests are served but metered as 0 (as in AV-153389)"
@@ -2699,7 +2708,7 @@ batch_leftovers() {
 # request by request (for Bedrock: on the runtime, at the standard rate), so it finishes in
 # seconds; it proves the Files and Batches API, the batch storage and the API key's batch role.
 probe_batch() {
-	local model="$1" kind="$2" ref="$3" url file body i code fid bid status="" route out_id err_id n_ok first start elapsed left
+	local model="$1" kind="$2" ref="$3" url file body i code fid bid status="" route out_id err_id n_ok n_dims first start elapsed left
 	local refhdr=()
 	[[ -n "$ref" && "$ref" != - ]] && refhdr=(-H "X-cb-model-ref: $ref")
 	if [[ "$kind" == *embedding* ]]; then url=/v1/embeddings; else url=/v1/chat/completions; fi
@@ -2805,8 +2814,18 @@ probe_batch() {
 		code=$(gw GET "/v1/files/$out_id/content")
 		n_ok=$(jq -s '[.[] | select(.response.status_code == 200)] | length' "$RESP_FILE" 2>/dev/null)
 	fi
-	if [[ "${n_ok:-0}" == 2 ]]; then
-		pass "inference: $model batch completed in ${elapsed}s: 2 of 2 requests answered${route:+ ($route)}"
+	# With --embedding-dimensions the batch's vectors must have that size too.
+	n_dims=0
+	if [[ -n "$EMBED_DIMS" && "$kind" == *embedding* && "${n_ok:-0}" == 2 ]]; then
+		n_dims=$(jq -s --argjson d "$EMBED_DIMS" '[.[] | select(.response.status_code == 200) |
+			select((.response.body.data[0].embedding | length) != $d)] | length' "$RESP_FILE" 2>/dev/null)
+		n_dims="${n_dims:-2}"
+	fi
+	if [[ "${n_ok:-0}" == 2 && "$n_dims" != 0 ]]; then
+		fail "inference: $model batch completed in ${elapsed}s, but $n_dims of 2 answers did not return $EMBED_DIMS dimensions"
+		hint "\"dimensions\" in a batch line did not reach the model: check how the gateway build passes batch request bodies on"
+	elif [[ "${n_ok:-0}" == 2 ]]; then
+		pass "inference: $model batch completed in ${elapsed}s: 2 of 2 requests answered${EMBED_DIMS:+$([[ "$kind" == *embedding* ]] && echo ", $EMBED_DIMS dimensions each")}${route:+ ($route)}"
 	else
 		first=""
 		if [[ -n "$err_id" ]]; then

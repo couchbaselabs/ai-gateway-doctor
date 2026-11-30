@@ -412,7 +412,13 @@ function updatePlayDimensions() {
   const custom = playTarget() === 'custom';
   const m = configData?.models.find((x) => x.modelName === f.model.value);
   const type = f.requestType.value;
-  f.dimensions.disabled = !(type === 'embeddings' || (!custom && type === 'auto' && m && /embedding/.test(m.kind)));
+  // The same rule as the server: a sandbox model's kind decides (single request or batch);
+  // a custom endpoint has no config, so the request type decides, and for a batch an
+  // "embed" model name.
+  const embedding = custom
+    ? type === 'embeddings' || (type === 'batch' && /embed/i.test(customModelName()))
+    : (type === 'auto' || type === 'batch') && Boolean(m && /embedding/.test(m.kind));
+  f.dimensions.disabled = !embedding;
 }
 playForm.elements.requestType.addEventListener('change', updatePlayDimensions);
 
@@ -713,9 +719,10 @@ function guessRequestType() {
   // Only between chat and embeddings, and only for a custom endpoint: a chosen moderations
   // or batch request stays, and a sandbox takes the kind from its config.
   const type = playForm.elements.requestType;
-  if (playTarget() !== 'custom' || ['moderations', 'batch'].includes(type.value)) return;
-  type.value = /embed/i.test(customModelName()) ? 'embeddings' : 'chat';
-  updatePlayDimensions();
+  if (playTarget() === 'custom' && !['moderations', 'batch'].includes(type.value)) {
+    type.value = /embed/i.test(customModelName()) ? 'embeddings' : 'chat';
+  }
+  updatePlayDimensions(); // a custom batch follows the model name too
 }
 
 playForm.elements.customModelPick.addEventListener('change', () => {
