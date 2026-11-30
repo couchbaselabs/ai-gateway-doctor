@@ -255,7 +255,8 @@
             <p class="hint">Stops <code>ai-gateway.service</code> on the sandbox's gateway, saves the current binary as
               <code>&lt;binary&gt;.bak-&lt;time&gt;</code>, puts the build in place and starts the service with systemctl. If the
               service does not come up, the saved binary is put back. Check first shows the gateway's binary and how the build
-              gets there, and changes nothing. The result appears under Results.</p>
+              gets there. It replaces nothing; when the gateway cannot reach the build URL it installs a one-minute ssh key on the
+              node (EC2 Instance Connect) and logs in once, to see whether the build can be copied there. The result appears under Results.</p>
           </details>
         </section>
 

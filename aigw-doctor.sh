@@ -81,6 +81,8 @@
 #                          (the linux-<arch>.gz file in it is picked), or the .gz file itself.
 #                          Only this is done, not the checks. --check shows what would happen
 #                          (the gateway's binary, its architecture, how the build gets there);
+#                          to find that out it may install a one-minute ssh key on the node
+#                          (EC2 Instance Connect) and log in once; nothing else changes;
 #                          --fix does it after a confirmation: download and unpack the build
 #                          next to the binary, stop the service, save the current binary as
 #                          <binary>.bak-<time>, put the new one in place and start the service.
@@ -977,6 +979,10 @@ build_unstage() {
 	SSM_SCP_ERR="$err"
 	return 0
 }
+# file_sha256 FILE: its sha256 in hex (sha256sum on Linux, shasum on macOS).
+file_sha256() {
+	if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi 2>/dev/null | cut -c1-64
+}
 # bucket_region BUCKET: print the bucket's region. Returns 1 when it cannot be found: a guess
 # would sign the download link for the wrong region.
 bucket_region() {
@@ -993,7 +999,7 @@ bucket_region() {
 
 step_install_build() {
 	step "Install a gateway build ($BUILD_URL)"
-	local os_user inst bucket_region
+	local os_user inst bucket_region want_sha=""
 	local target out arch node_arch bin sha active reach method="" src shown_src local_gz key link script shown result new_sha backup unit="$AIGW_SERVICE"
 	target=$(target_for "$AIGW_INSTANCE" "$AIGW_SSH")
 	if allowed check && [[ -z "$target" ]]; then
@@ -1095,6 +1101,14 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 		resp_init
 		local_gz="$RESP_DIR/${BUILD_FILE_URL##*/}"
 		run fix curl -fsSL --max-time 900 -o "$local_gz" "$BUILD_FILE_URL" || { allowed fix && { fail "build: could not download $BUILD_FILE_URL here"; return 1; }; }
+		# The node installs only the file that was downloaded here: its sha256 goes into the
+		# node script, which checks its own root-owned copy before unpacking.
+		if allowed fix; then
+			want_sha=$(file_sha256 "$local_gz")
+			[[ "$want_sha" =~ ^[0-9a-f]{64}$ ]] || { fail "build: could not take the sha256 of the downloaded build (needs shasum or sha256sum here)"; return 1; }
+		else
+			want_sha="<sha256 of the download>"
+		fi
 		if [[ "$target" == ssh:* ]]; then
 			BUILD_STAGE_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 			BUILD_STAGE_DEST="${target#ssh:}"
@@ -1122,7 +1136,8 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 			fi
 		fi
 		if [[ -n "$BUILD_STAGE" ]]; then
-			src="sudo mv '$BUILD_STAGE/build.gz' \"\$tmp.gz\""
+			# cp, not mv: a new file owned by root, not the one the login may still hold open.
+			src="sudo cp '$BUILD_STAGE/build.gz' \"\$tmp.gz\""
 			shown_src="$src"
 		elif [[ "$method" == *"passed through s3://"* ]]; then
 			key="aigw-doctor/$(date +%Y%m%d%H%M%S)-$$-$RANDOM/${BUILD_FILE_URL##*/}"
@@ -1149,7 +1164,7 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 	# 4. on the node: unpack next to the binary, check it, stop, save, swap, start. If the
 	# service does not come up, the saved binary is put back and the service started again.
 	script="set -e
-unit='$unit'; bin='$bin'; staged='$BUILD_STAGE'
+unit='$unit'; bin='$bin'; staged='$BUILD_STAGE'; want='$want_sha'
 # The folder the build was copied into (when it was): removed on every way out.
 unstage() { [ -z \"\$staged\" ] || sudo rm -rf \"\$staged\"; }
 # One install at a time per binary: the lock folder holds this script's pid and, later, the
@@ -1170,6 +1185,13 @@ trap 'exit 143' HUP INT TERM
 trap 'unstage; sudo rm -rf \"\$tmp\" \"\$tmp.gz\" \"\$lock\"' EXIT
 tmp=\$(sudo mktemp \"\$bin.new.XXXXXX\")
 __SRC__ || { echo 'RESULT nofile'; exit 0; }
+# A build that came through this machine must be the file downloaded there: the copy just
+# made (root's own, next to the binary) is checked, and only that copy is used from here.
+if [ -n \"\$want\" ]; then
+  sudo chown root \"\$tmp.gz\"; sudo chmod 600 \"\$tmp.gz\"
+  got=\$(sudo sha256sum \"\$tmp.gz\" | cut -c1-64)
+  [ \"\$got\" = \"\$want\" ] || { echo \"RESULT changed \$got\"; exit 0; }
+fi
 sudo sh -c \"gunzip -c '\$tmp.gz' > '\$tmp'\" 2>/dev/null || { echo \"RESULT notgzip \$(sudo head -c 80 \"\$tmp.gz\" | tr -c '[:alnum:][:punct:]' ' ')\"; exit 0; }
 [ \"\$(sudo head -c 4 \"\$tmp\" | od -An -c | tr -d ' ')\" = '177ELF' ] || { echo 'RESULT notbinary'; exit 0; }
 m=\$(sudo od -An -t u1 -j 18 -N 1 \"\$tmp\" | tr -d ' ')
@@ -1268,6 +1290,10 @@ echo \"\$unit is \$(systemctl is-active \"\$unit\")\""
 	nofile)
 		fail "build: the build file did not arrive on $(target_label "$target"); nothing was changed"
 		hint "the download or the move on the node failed; the output of the run is in the full log"
+		;;
+	changed*)
+		fail "build: the file on $(target_label "$target") is not the build downloaded here (sha256 ${result#changed } on the node, $want_sha here); nothing was changed"
+		hint "the file was cut short or replaced on its way; run this again, and if it repeats check who can write to /tmp/aigw-doctor-build.* on the node"
 		;;
 	notgzip*)
 		fail "build: what arrived on the node is not the .gz build (it starts with: ${result#notgzip }); nothing was changed"
