@@ -147,6 +147,10 @@
 #                          (default: $AIGW_DOCTOR_KEYS_DIR or ~/.aigw-doctor/keys)
 #   --key-expiry SECS      lifetime of a key --capella-api-key creates (default: 86400, a day)
 #   --models LIST          comma-separated modelName or id values to test (default: all)
+#   --embedding-dimensions N
+#                          send "dimensions": N in every embeddings request and expect
+#                          vectors of that length (default: not sent; the vector length
+#                          is then checked against the config's embeddingDimensions)
 #   --skip-inference       do not send inference requests
 #   --probe-guardrails     also send each chat model with jailbreak detection a mild
 #                          prompt-attack probe and expect it to be blocked (HTTP 422)
@@ -244,6 +248,7 @@ KEYS_DIR="${AIGW_DOCTOR_KEYS_DIR:-$HOME/.aigw-doctor/keys}"
 KEY_EXPIRY=86400
 SAVE_KEY_FILE=""
 MODELS_FILTER=""
+EMBED_DIMS=""
 SKIP_INFERENCE=false
 PROBE_GUARDRAILS=false
 PROBE_RATE_LIMIT=false
@@ -301,6 +306,7 @@ while [[ $# -gt 0 ]]; do
 	--keys-dir) KEYS_DIR="$2"; shift ;;
 	--key-expiry) KEY_EXPIRY="$2"; shift ;;
 	--models) MODELS_FILTER="$2"; shift ;;
+	--embedding-dimensions) EMBED_DIMS="$2"; shift ;;
 	--skip-inference) SKIP_INFERENCE=true ;;
 	--probe-guardrails) PROBE_GUARDRAILS=true ;;
 	--probe-rate-limit) PROBE_RATE_LIMIT=true ;;
@@ -334,6 +340,8 @@ if [[ -n "$BUILD_URL" ]]; then
 	[[ "$AIGW_SERVICE" =~ ^[A-Za-z0-9@_.-]+$ ]] || die "--aigw-service must be a systemd unit name"
 	$INFRA || die "--install-build cannot be combined with --inference-only"
 fi
+
+[[ -z "$EMBED_DIMS" || "$EMBED_DIMS" =~ ^[1-9][0-9]{0,4}$ ]] || die "--embedding-dimensions takes a whole number from 1 to 99999"
 
 # --from: a console URL with the organization, or a bare id. The URL also gives the control
 # plane: the console at <host> has its API at api.<host>.
@@ -2583,7 +2591,7 @@ probe_burst() {
 	fi
 	if [[ "$kind" == *embedding* ]]; then
 		path=/v1/embeddings
-		body=$(jq -nc --arg m "$model" '{model: $m, input: "aigw-doctor burst probe"}')
+		body=$(embed_body "$model" "aigw-doctor burst probe")
 	else
 		path=/v1/chat/completions
 		body=$(jq -nc --arg m "$model" '{model: $m, max_tokens: 1, temperature: 0, messages: [{role: "user", content: "Reply with only the word OK."}]}')
@@ -2698,7 +2706,7 @@ probe_batch() {
 	file="$RESP_DIR/batch.jsonl" # in the private response directory; removed on exit too
 	for i in 1 2; do
 		if [[ "$kind" == *embedding* ]]; then
-			body=$(jq -nc --arg m "$model" --arg i "$i" '{model: $m, input: ("aigw-doctor batch probe " + $i)}')
+			body=$(embed_body "$model" "aigw-doctor batch probe $i")
 		else
 			body=$(jq -nc --arg m "$model" --arg i "$i" '{model: $m, max_tokens: 16, temperature: 0,
 				messages: [{role: "user", content: ("Reply with only the number " + $i + ".")}]}')
@@ -3074,11 +3082,19 @@ gateway_info() {
 	return 0
 }
 
+# embed_body MODEL INPUT: the body of an embeddings request, with "dimensions" when
+# --embedding-dimensions is given.
+embed_body() {
+	jq -nc --arg m "$1" --arg i "$2" --arg d "$EMBED_DIMS" \
+		'{model: $m, input: $i} + (if $d == "" then {} else {dimensions: ($d | tonumber)} end)'
+}
+
 # probe_embedding MODEL DIMS: one embeddings request; checks the vector length against
+# --embedding-dimensions when given (it is then sent in the request), else against
 # embeddingDimensions when the config sets it. Returns 2 when the gateway is unreachable.
 probe_embedding() {
 	local model="$1" dims="$2" body code secs n
-	body=$(jq -nc --arg m "$model" '{model: $m, input: "aigw-doctor probe"}')
+	body=$(embed_body "$model" "aigw-doctor probe")
 	read -r code _ secs <<<"$(call /v1/embeddings none "$body")"
 	allowed check || return 0
 	if [[ "$code" == 000 ]]; then
@@ -3094,12 +3110,20 @@ probe_embedding() {
 	elif [[ "$code" != 200 ]]; then
 		fail "inference: $model embeddings HTTP $code: $(resp_error)"
 		hint "HTTP 5xx: the embedding backend failed (see the gateway log); HTTP 4xx: check the model name"
+		[[ -z "$EMBED_DIMS" || "$code" != 4* ]] || hint "the request asked for $EMBED_DIMS dimensions (--embedding-dimensions): the model may not offer that size, or may not take \"dimensions\" at all"
 		return 0
 	fi
 	INFERENCE_RAN=true
 	MODEL_OK=true
 	n=$(jq '.data[0].embedding | length' "$RESP_FILE" 2>/dev/null)
-	if [[ "$dims" != - && -n "$n" && "$n" != "$dims" ]]; then
+	if [[ -n "$EMBED_DIMS" && "$n" != "$EMBED_DIMS" ]]; then
+		fail "inference: $model embeddings returned ${n:-no} dimensions, the request asked for $EMBED_DIMS"
+		hint "\"dimensions\" did not reach the model or the model ignores it: check that the model offers $EMBED_DIMS dimensions, and the gateway log for the request it sent"
+		usage_check "$model" embeddings "$secs" || true # the two problems are reported apart
+	elif [[ -n "$EMBED_DIMS" ]]; then
+		usage_check "$model" embeddings "$secs" &&
+			pass "inference: $model embeddings OK ($n dimensions, as asked, ${secs}s, $(usage_text embeddings))"
+	elif [[ "$dims" != - && -n "$n" && "$n" != "$dims" ]]; then
 		warn "inference: $model embeddings returned $n dimensions, config says $dims"
 		hint "set embeddingDimensions in the model config to match, or check which embedding model is deployed"
 		usage_check "$model" embeddings "$secs" || true # the two problems are reported apart

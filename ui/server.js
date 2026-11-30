@@ -52,6 +52,7 @@ const OPTIONS = {
   orgId: ['--org-id', /^[0-9a-fA-F-]{8,64}$/],
   models: ['--models', /^[\w.:/@,-]+$/],
   threshold: ['--threshold', /^\d{1,2}$/],
+  embeddingDimensions: ['--embedding-dimensions', /^[1-9]\d{0,4}$/],
 };
 const FLAGS = {
   inferenceOnly: '--inference-only',
@@ -1238,6 +1239,10 @@ async function preparePlayground(body) {
 
   let path_ = '/v1/embeddings';
   let payload = { model: modelName, input: prompt };
+  // "dimensions" is sent only when the form gives one (embeddings requests).
+  const dimensions = String(body.dimensions ?? '').trim();
+  if (dimensions && !/^[1-9]\d{0,4}$/.test(dimensions)) throw new Error('Dimensions must be a whole number from 1 to 99999');
+  if (embedding && !type && dimensions) payload.dimensions = Number(dimensions);
   const stream = body.stream === true && !embedding && !type; // only chat is streamed
   if (type === 'moderations') {
     // A Bedrock deployment is named by X-cb-model-ref (its id); "model" names a guardrail
@@ -1283,7 +1288,7 @@ function playgroundResult(p, res, text, extra = {}) {
   const content = extra.content !== undefined ? extra.content
     : p.type === 'moderations' ? moderationSummary(json)
     : p.embedding
-      ? json?.data?.[0]?.embedding ? `${json.data[0].embedding.length}-dimension vector: [${json.data[0].embedding.slice(0, 6).map((x) => x.toFixed(4)).join(', ')}, …]` : ''
+      ? json?.data?.[0]?.embedding ? `${json.data[0].embedding.length}-dimension vector${p.payload.dimensions && p.payload.dimensions !== json.data[0].embedding.length ? ` (the request asked for ${p.payload.dimensions})` : ''}: [${json.data[0].embedding.slice(0, 6).map((x) => x.toFixed(4)).join(', ')}, …]` : ''
       : json?.choices?.[0]?.message?.content ?? '';
   // A served chat or embeddings request must say how many tokens it used: the gateway meters
   // from this (AV-153389). A streamed answer carries usage only when the client asks for it.
@@ -1406,7 +1411,7 @@ async function playgroundBatch(body) {
   }
   const started = Date.now();
   const lineUrl = p.embedding ? '/v1/embeddings' : '/v1/chat/completions';
-  const base = p.embedding ? { model: p.modelName } : { ...p.payload, messages: undefined };
+  const base = p.embedding ? { ...p.payload, input: undefined } : { ...p.payload, messages: undefined };
   const system = p.embedding ? [] : p.payload.messages.slice(0, -1);
   const jsonl = prompts.map((text, i) => JSON.stringify({
     custom_id: `line-${i + 1}`, method: 'POST', url: lineUrl,

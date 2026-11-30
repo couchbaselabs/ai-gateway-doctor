@@ -13,7 +13,7 @@ const EDITS_KEY = 'aigw-doctor-edits-v2';
 localStorage.removeItem('aigw-doctor-edits');
 const SELECTED_KEY = 'aigw-doctor-selected';
 const TEXT_FIELDS = ['config', 'region', 'tenantId', 'aigwInstance', 'cbInstance', 'aigwUrl', 'threshold',
-  'cpUser', 'cpUrl', 'orgId', 'apiKeyFile', 'models'];
+  'cpUser', 'cpUrl', 'orgId', 'apiKeyFile', 'models', 'embeddingDimensions'];
 const RADIOS = { scope: 'all', mode: 'check', keySource: 'create' };
 const SECRET_FIELDS = { cpPassword: 'CP_PASSWORD', apiKey: 'AIGW_API_KEY' };
 const RANK = { fail: 3, warn: 2, pass: 1, skip: 0 };
@@ -403,7 +403,18 @@ function updatePlayCache() {
   }
   playForm.elements.maxTokens.disabled = Boolean(embedding);
   playForm.elements.temperature.disabled = Boolean(embedding);
+  updatePlayDimensions();
 }
+// Dimensions belongs to embeddings requests only: a sandbox model of kind embedding, or a
+// custom endpoint with the request type set to embeddings.
+function updatePlayDimensions() {
+  const f = playForm.elements;
+  const custom = playTarget() === 'custom';
+  const m = configData?.models.find((x) => x.modelName === f.model.value);
+  const type = f.requestType.value;
+  f.dimensions.disabled = !(type === 'embeddings' || (!custom && type === 'auto' && m && /embedding/.test(m.kind)));
+}
+playForm.elements.requestType.addEventListener('change', updatePlayDimensions);
 
 playForm.elements.model.addEventListener('change', updatePlayCache);
 
@@ -624,6 +635,7 @@ function updatePlayTarget() {
   // cache found for the model, or plain names.
   if (custom) showDetectedCache();
   else updatePlayCache();
+  updatePlayDimensions();
 }
 
 // ---- Detect cache (custom endpoint) ----
@@ -703,6 +715,7 @@ function guessRequestType() {
   const type = playForm.elements.requestType;
   if (playTarget() !== 'custom' || ['moderations', 'batch'].includes(type.value)) return;
   type.value = /embed/i.test(customModelName()) ? 'embeddings' : 'chat';
+  updatePlayDimensions();
 }
 
 playForm.elements.customModelPick.addEventListener('change', () => {
@@ -922,6 +935,7 @@ playForm.addEventListener('submit', (e) => {
       custom: true, ...customBody(), model: customModelName(), ...extras,
       cacheType: f.cacheType.value, prompt: f.prompt.value, system: f.system.value,
       maxTokens: f.maxTokens.value, temperature: f.temperature.value, debug: f.debug.checked, stream: f.stream.checked,
+      dimensions: f.dimensions.disabled ? '' : f.dimensions.value,
     });
     return;
   }
@@ -930,6 +944,7 @@ playForm.addEventListener('submit', (e) => {
     sandbox: run.sandbox, config: run.config, region: run.region, aigwUrl: run.aigwUrl, ...keyChoice(run),
     model: f.model.value, cacheType: f.cacheType.value, prompt: f.prompt.value, system: f.system.value,
     maxTokens: f.maxTokens.value, temperature: f.temperature.value, debug: f.debug.checked, stream: f.stream.checked,
+      dimensions: f.dimensions.disabled ? '' : f.dimensions.value,
     ...extras,
   });
 });
@@ -1394,6 +1409,7 @@ function formBody() {
     cpUser: models ? v('cpUser') : '',
     cpPassword: models ? form.elements.cpPassword.value : '',
     models: models ? v('models') : '',
+    embeddingDimensions: models ? v('embeddingDimensions') : '',
     probeGuardrails: models && form.elements.probeGuardrails.checked,
     probeRateLimit: models && form.elements.probeRateLimit.checked,
     probeBatch: models && form.elements.probeBatch.checked,
