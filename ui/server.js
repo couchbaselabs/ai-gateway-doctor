@@ -1536,7 +1536,10 @@ async function playgroundBatch(body) {
       const b = line.response?.body || {};
       if (b.error || line.error) return `error: ${(b.error || line.error).code || ''} ${(b.error || line.error).message || ''}`.trim();
       if (b.choices) return `${b.choices[0]?.message?.content ?? ''}${b.choices[0]?.finish_reason && b.choices[0].finish_reason !== 'stop' ? ` [${b.choices[0].finish_reason}]` : ''}`;
-      if (b.data) return `${b.data[0]?.embedding?.length ?? '?'}-dimension vector`;
+      if (b.data) {
+        const n = b.data[0]?.embedding?.length;
+        return `${n ?? '?'}-dimension vector${p.payload.dimensions && p.payload.dimensions !== n ? ` (the request asked for ${p.payload.dimensions})` : ''}`;
+      }
       return JSON.stringify(b).slice(0, 200);
     };
     const byId = new Map([...output, ...errors].map((l) => [l.custom_id, l]));

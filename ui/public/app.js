@@ -412,12 +412,13 @@ function updatePlayDimensions() {
   const custom = playTarget() === 'custom';
   const m = configData?.models.find((x) => x.modelName === f.model.value);
   const type = f.requestType.value;
-  // The same rule as the server: a sandbox model's kind decides (single request or batch);
+  // The same rule as the server: a sandbox model's kind decides, whatever request type is
+  // picked except moderations (single request or batch);
   // a custom endpoint has no config, so the request type decides, and for a batch an
   // "embed" model name.
   const embedding = custom
     ? type === 'embeddings' || (type === 'batch' && /embed/i.test(customModelName()))
-    : (type === 'auto' || type === 'batch') && Boolean(m && /embedding/.test(m.kind));
+    : type !== 'moderations' && Boolean(m && /embedding/.test(m.kind));
   f.dimensions.disabled = !embedding;
 }
 playForm.elements.requestType.addEventListener('change', updatePlayDimensions);
