@@ -1098,7 +1098,16 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 		if [[ "$target" == ssh:* ]]; then
 			BUILD_STAGE_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 			BUILD_STAGE_DEST="${target#ssh:}"
-			build_stage_copy "$local_gz" || { fail "build: could not copy the build to $BUILD_STAGE_DEST: $SSM_SCP_ERR"; return 1; }
+			if ! build_stage_copy "$local_gz"; then
+				# A shell over ssh does not prove that scp works: the bucket is the way out.
+				if [[ -z "$BUILD_BUCKET" ]]; then
+					fail "build: could not copy the build to $BUILD_STAGE_DEST: $SSM_SCP_ERR"
+					hint "check scp to that host, or re-run with --build-bucket <S3 bucket you can write to>"
+					return 1
+				fi
+				note "the copy over ssh failed ($SSM_SCP_ERR); passing the build through s3://$BUILD_BUCKET"
+				method="downloaded here and passed through s3://$BUILD_BUCKET"
+			fi
 		elif [[ "$method" == *"scp through Session Manager"* ]]; then
 			BUILD_STAGE_INST="$inst" BUILD_STAGE_USER="$os_user" BUILD_STAGE_DEST="$os_user@$inst"
 			if ! build_stage_copy "$local_gz"; then
