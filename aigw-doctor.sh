@@ -93,8 +93,10 @@
 #                          and copied to the node with scp through Session Manager (a
 #                          one-minute key from EC2 Instance Connect; needs the Session
 #                          Manager plugin and ssh here), or over --aigw-ssh
-#   --build-bucket BUCKET  S3 bucket to pass the build through when scp is not possible:
-#                          uploaded, fetched by the node with a 15-minute link, deleted
+#   --build-bucket BUCKET  S3 bucket to pass the build through when scp is not possible
+#                          or the copy fails: uploaded, fetched by the node with a
+#                          15-minute link, deleted. The bucket's region is looked up; set
+#                          AIGW_BUILD_BUCKET_REGION when you may not read it
 #   --aigw-os-user NAME    the login on the gateway node for that scp (default: the user the
 #                          binary lives under in /home, else ec2-user)
 #   --aigw-service NAME    the gateway's systemd unit (default: ai-gateway.service)
@@ -885,10 +887,19 @@ build_file() {
 # reaches the node's sshd through an SSM session (AWS-StartSSHSession).
 SSM_KEY="" SSM_SCP_ERR=""
 # ssm_ssh_opts INSTANCE: the ssh/scp options, one per line.
+# ssh hands ProxyCommand to a shell and expands % in it first: every argument is quoted for
+# the shell (a profile name may hold spaces) and its % doubled; only %p is left for ssh.
 ssm_ssh_opts() {
+	local a proxy="" sq="'\\''" args=(aws ssm start-session --region "$REGION")
+	[[ -z "$AWS_PROFILE_ARG" ]] || args+=(--profile "$AWS_PROFILE_ARG")
+	args+=(--target "$1" --document-name AWS-StartSSHSession --parameters)
+	for a in "${args[@]}"; do
+		a="${a//%/%%}"
+		proxy+="'${a//\'/$sq}' "
+	done
 	printf '%s\n' -i "$SSM_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o LogLevel=ERROR \
 		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o "ProxyCommand=aws ssm start-session --region $REGION${AWS_PROFILE_ARG:+ --profile $AWS_PROFILE_ARG} --target $1 --document-name AWS-StartSSHSession --parameters portNumber=%p"
+		-o "ProxyCommand=${proxy}portNumber=%p"
 }
 # ssm_push_key INSTANCE OS_USER: (re)install the one-minute key. Returns 1 with the reason in SSM_SCP_ERR.
 ssm_push_key() {
@@ -916,10 +927,74 @@ ssm_scp_ready() {
 	return 1
 }
 
+# The build is copied into a folder of its own on the node (mktemp there: two operators never
+# share a path), and that folder is removed on every way out.
+#   BUILD_STAGE       the folder on the node, empty when there is none
+#   BUILD_STAGE_DEST  user@host for ssh and scp; BUILD_STAGE_OPTS their options
+#   BUILD_STAGE_INST / BUILD_STAGE_USER  set for a copy through Session Manager (one-minute key)
+BUILD_STAGE="" BUILD_STAGE_DEST="" BUILD_STAGE_INST="" BUILD_STAGE_USER=""
+BUILD_STAGE_OPTS=(-o BatchMode=yes)
+# build_stage_ssh: fill BUILD_STAGE_OPTS for a Session Manager copy, with a fresh key.
+build_stage_ssh() {
+	local o
+	[[ -n "$BUILD_STAGE_INST" ]] || return 0
+	ssm_push_key "$BUILD_STAGE_INST" "$BUILD_STAGE_USER" || return 1
+	BUILD_STAGE_OPTS=()
+	while IFS= read -r o; do BUILD_STAGE_OPTS+=("$o"); done < <(ssm_ssh_opts "$BUILD_STAGE_INST")
+}
+# build_stage_copy FILE: make the folder on the node and copy FILE into it as build.gz.
+# Returns 1 with the reason in SSM_SCP_ERR and no folder left on the node.
+build_stage_copy() {
+	local dir out
+	SSM_SCP_ERR=""
+	if ! allowed fix; then
+		BUILD_STAGE="/tmp/aigw-doctor-build.<random>"
+		run fix scp "$1" "$BUILD_STAGE_DEST:$BUILD_STAGE/build.gz"
+		return 0
+	fi
+	build_stage_ssh || return 1
+	out=$(ssh "${BUILD_STAGE_OPTS[@]}" "$BUILD_STAGE_DEST" 'mktemp -d /tmp/aigw-doctor-build.XXXXXXXX' 2>&1 </dev/null)
+	dir=$(tail -n 1 <<<"$out")
+	if [[ ! "$dir" =~ ^/tmp/aigw-doctor-build\.[A-Za-z0-9]{8}$ ]]; then
+		SSM_SCP_ERR="no folder for the copy on the node: $(cut -c1-200 <<<"$dir")"
+		return 1
+	fi
+	BUILD_STAGE="$dir"
+	# The key lasts a minute: install it again right before the copy.
+	if build_stage_ssh && run fix scp "${BUILD_STAGE_OPTS[@]}" "$1" "$BUILD_STAGE_DEST:$dir/build.gz" </dev/null; then
+		return 0
+	fi
+	SSM_SCP_ERR="${SSM_SCP_ERR:-scp ended with an error (see the full log)}"
+	build_unstage
+	return 1
+}
+# build_unstage: remove the folder from the node (best effort), from this machine.
+build_unstage() {
+	local dir="$BUILD_STAGE" err="$SSM_SCP_ERR"
+	BUILD_STAGE=""
+	[[ "$dir" =~ ^/tmp/aigw-doctor-build\.[A-Za-z0-9]{8}$ ]] || return 0
+	build_stage_ssh && ssh "${BUILD_STAGE_OPTS[@]}" "$BUILD_STAGE_DEST" "rm -rf '$dir'" >/dev/null 2>&1 </dev/null
+	SSM_SCP_ERR="$err"
+	return 0
+}
+# bucket_region BUCKET: print the bucket's region. Returns 1 when it cannot be found: a guess
+# would sign the download link for the wrong region.
+bucket_region() {
+	local r
+	if [[ -n "${AIGW_BUILD_BUCKET_REGION:-}" ]]; then printf '%s\n' "$AIGW_BUILD_BUCKET_REGION"; return 0; fi
+	if r=$(aws s3api get-bucket-location --region us-east-1 --bucket "$1" --query LocationConstraint --output text 2>/dev/null); then
+		case "$r" in "" | None | null) r=us-east-1 ;; EU) r=eu-west-1 ;; esac
+	else
+		r=$(aws s3api head-bucket --region us-east-1 --bucket "$1" --query BucketRegion --output text 2>/dev/null) || return 1
+	fi
+	[[ "$r" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || return 1
+	printf '%s\n' "$r"
+}
+
 step_install_build() {
 	step "Install a gateway build ($BUILD_URL)"
-	local os_user inst bucket_region opts=() o
-	local target out arch node_arch bin sha active reach method="" src shown_src remote_tmp local_gz key link script shown result new_sha backup unit="$AIGW_SERVICE"
+	local os_user inst bucket_region
+	local target out arch node_arch bin sha active reach method="" src shown_src local_gz key link script shown result new_sha backup unit="$AIGW_SERVICE"
 	target=$(target_for "$AIGW_INSTANCE" "$AIGW_SSH")
 	if allowed check && [[ -z "$target" ]]; then
 		fail "build: the gateway is not identified"
@@ -1021,24 +1096,38 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 		local_gz="$RESP_DIR/${BUILD_FILE_URL##*/}"
 		run fix curl -fsSL --max-time 900 -o "$local_gz" "$BUILD_FILE_URL" || { allowed fix && { fail "build: could not download $BUILD_FILE_URL here"; return 1; }; }
 		if [[ "$target" == ssh:* ]]; then
-			remote_tmp="/tmp/aigw-doctor-build.$$.gz"
-			run fix scp -o BatchMode=yes -o ConnectTimeout=10 "$local_gz" "${target#ssh:}:$remote_tmp" || { allowed fix && { fail "build: could not copy the build to ${target#ssh:}"; return 1; }; }
-			src="sudo mv '$remote_tmp' \"\$tmp.gz\""
-			shown_src="$src"
+			BUILD_STAGE_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
+			BUILD_STAGE_DEST="${target#ssh:}"
+			build_stage_copy "$local_gz" || { fail "build: could not copy the build to $BUILD_STAGE_DEST: $SSM_SCP_ERR"; return 1; }
 		elif [[ "$method" == *"scp through Session Manager"* ]]; then
-			remote_tmp="/tmp/aigw-doctor-build.$$.gz"
-			# The key lasts a minute: install it again right before the copy.
-			ssm_push_key "$inst" "$os_user" || { fail "build: $SSM_SCP_ERR"; return 1; }
-			while IFS= read -r o; do opts+=("$o"); done < <(ssm_ssh_opts "$inst")
-			run fix scp "${opts[@]}" "$local_gz" "$os_user@$inst:$remote_tmp" </dev/null || { allowed fix && { fail "build: could not copy the build to $inst with scp"; hint "the copy runs through Session Manager; check the Session Manager plugin, or pass --build-bucket"; return 1; }; }
-			src="sudo mv '$remote_tmp' \"\$tmp.gz\""
+			BUILD_STAGE_INST="$inst" BUILD_STAGE_USER="$os_user" BUILD_STAGE_DEST="$os_user@$inst"
+			if ! build_stage_copy "$local_gz"; then
+				# A login that works does not prove that a copy does: the bucket is the way out.
+				if [[ -z "$BUILD_BUCKET" ]]; then
+					fail "build: could not copy the build to $inst with scp: $SSM_SCP_ERR"
+					hint "the copy runs through Session Manager; check the Session Manager plugin, or re-run with --build-bucket <S3 bucket you can write to>"
+					return 1
+				fi
+				note "the copy with scp failed ($SSM_SCP_ERR); passing the build through s3://$BUILD_BUCKET"
+				method="downloaded here and passed through s3://$BUILD_BUCKET"
+			fi
+		fi
+		if [[ -n "$BUILD_STAGE" ]]; then
+			src="sudo mv '$BUILD_STAGE/build.gz' \"\$tmp.gz\""
 			shown_src="$src"
-		else
-			key="aigw-doctor/$(date +%Y%m%d%H%M%S)-$$/${BUILD_FILE_URL##*/}"
+		elif [[ "$method" == *"passed through s3://"* ]]; then
+			key="aigw-doctor/$(date +%Y%m%d%H%M%S)-$$-$RANDOM/${BUILD_FILE_URL##*/}"
 			# The link must be signed for the bucket's own region, which need not be the
 			# gateway's: a link for another region returns an error page, not the file.
-			bucket_region=$(aws s3api get-bucket-location --bucket "$BUILD_BUCKET" --query LocationConstraint --output text 2>/dev/null)
-			case "$bucket_region" in "" | None | null) bucket_region=us-east-1 ;; EU) bucket_region=eu-west-1 ;; esac
+			if allowed fix; then
+				bucket_region=$(bucket_region "$BUILD_BUCKET") || {
+					fail "build: could not find the region of s3://$BUILD_BUCKET"
+					hint "you need s3:GetBucketLocation or s3:ListBucket on it; or set AIGW_BUILD_BUCKET_REGION=<its region>"
+					return 1
+				}
+			else
+				bucket_region="<region of the bucket>"
+			fi
 			BUILD_S3_REGION="$bucket_region"
 			BUILD_S3="s3://$BUILD_BUCKET/$key"
 			run fix aws s3 cp --region "$bucket_region" --only-show-errors "$local_gz" "$BUILD_S3" || { allowed fix && { BUILD_S3=""; fail "build: could not upload to s3://$BUILD_BUCKET"; hint "you need s3:PutObject on the bucket"; return 1; }; }
@@ -1051,7 +1140,9 @@ curl -fsSI --max-time 15 -o /dev/null '$BUILD_FILE_URL' 2>/dev/null && echo 'REA
 	# 4. on the node: unpack next to the binary, check it, stop, save, swap, start. If the
 	# service does not come up, the saved binary is put back and the service started again.
 	script="set -e
-unit='$unit'; bin='$bin'
+unit='$unit'; bin='$bin'; staged='$BUILD_STAGE'
+# The folder the build was copied into (when it was): removed on every way out.
+unstage() { [ -z \"\$staged\" ] || sudo rm -rf \"\$staged\"; }
 # One install at a time per binary: the lock folder holds this script's pid and, later, the
 # backup it made. A lock whose owner is gone was left by a killed install and is taken over.
 # The lock folder is never removed for that: whoever creates takeover-<dead pid> inside it
@@ -1059,15 +1150,15 @@ unit='$unit'; bin='$bin'
 lock=\"\$bin.install-lock\"
 if ! sudo mkdir \"\$lock\" 2>/dev/null; then
   owner=\$(sudo cat \"\$lock/pid\" 2>/dev/null || true) # no pid yet: its owner is just starting
-  if [ -z \"\$owner\" ] || sudo kill -0 \"\$owner\" 2>/dev/null; then echo \"RESULT busy \$owner\"; exit 0; fi
-  sudo mkdir \"\$lock/takeover-\$owner\" 2>/dev/null || { echo 'RESULT busy'; exit 0; }
+  if [ -z \"\$owner\" ] || sudo kill -0 \"\$owner\" 2>/dev/null; then unstage; echo \"RESULT busy \$owner\"; exit 0; fi
+  sudo mkdir \"\$lock/takeover-\$owner\" 2>/dev/null || { unstage; echo 'RESULT busy'; exit 0; }
   echo \$\$ | sudo tee \"\$lock/pid\" >/dev/null
   sudo rm -f \"\$lock/bak\"; sudo sh -c \"rm -f '\$bin'.new.*\"
 fi
 echo \$\$ | sudo tee \"\$lock/pid\" >/dev/null
 tmp=''
 trap 'exit 143' HUP INT TERM
-trap 'sudo rm -rf \"\$tmp\" \"\$tmp.gz\" \"\$lock\"' EXIT
+trap 'unstage; sudo rm -rf \"\$tmp\" \"\$tmp.gz\" \"\$lock\"' EXIT
 tmp=\$(sudo mktemp \"\$bin.new.XXXXXX\")
 __SRC__ || { echo 'RESULT nofile'; exit 0; }
 sudo sh -c \"gunzip -c '\$tmp.gz' > '\$tmp'\" 2>/dev/null || { echo \"RESULT notgzip \$(sudo head -c 80 \"\$tmp.gz\" | tr -c '[:alnum:][:punct:]' ' ')\"; exit 0; }
@@ -1085,7 +1176,7 @@ set +e
 # service is started again (also when this script is ended early).
 phase=stopping
 restore() { sudo systemctl stop \"\$unit\" 2>/dev/null; sudo cp -p \"\$bak\" \"\$bin\"; sudo systemctl start \"\$unit\"; sleep 5; }
-trap 'sudo rm -f \"\$tmp\" \"\$tmp.gz\"; [ \"\$phase\" = done ] || { restore; echo \"RESULT interrupted \$(systemctl is-active \"\$unit\")\"; }; sudo rm -rf \"\$lock\"' EXIT
+trap 'unstage; sudo rm -f \"\$tmp\" \"\$tmp.gz\"; [ \"\$phase\" = done ] || { restore; echo \"RESULT interrupted \$(systemctl is-active \"\$unit\")\"; }; sudo rm -rf \"\$lock\"' EXIT
 if ! sudo systemctl stop \"\$unit\"; then
   sudo systemctl start \"\$unit\"; phase=done
   echo \"RESULT stopfailed \$(systemctl is-active \"\$unit\")\"; exit 0
@@ -1112,10 +1203,11 @@ fi"
 	SSM_WAIT=1200 # download (up to 10 minutes) plus stop, swap and start
 	# If the run is interrupted and the cancelled script could not undo its own work (it was
 	# killed outright), this puts the saved binary back when the service is left stopped.
-	SSM_ON_CANCEL="unit='$unit'; bin='$bin'
+	SSM_ON_CANCEL="unit='$unit'; bin='$bin'; staged='$BUILD_STAGE'
 lock=\"\$bin.install-lock\"
 owner=\$(sudo cat \"\$lock/pid\" 2>/dev/null)
 if [ -n \"\$owner\" ] && sudo kill -0 \"\$owner\" 2>/dev/null; then echo \"an install (pid \$owner) is still running on the node; nothing was changed\"; exit 0; fi
+[ -z \"\$staged\" ] || sudo rm -rf \"\$staged\"
 if [ ! -d \"\$lock\" ]; then echo \"\$unit is \$(systemctl is-active \"\$unit\")\"; exit 0; fi
 # The lock is still there: the install was killed before it could undo its work. Take the
 # lock over the same way an install does, so this never works beside one.
@@ -1133,6 +1225,9 @@ echo \"\$unit is \$(systemctl is-active \"\$unit\")\""
 	out=$(remote fix "$target" "$script" "$shown")
 	SSM_ON_CANCEL=""
 	SSM_WAIT=180
+	# The node script removes the staging folder itself; when it gave no result (it may never
+	# have run), remove it from here.
+	if grep -q '^RESULT ' <<<"$out"; then BUILD_STAGE=""; else build_unstage; fi
 	[[ -z "$BUILD_S3" ]] || { run fix aws s3 rm --region "$BUILD_S3_REGION" --only-show-errors "$BUILD_S3" && BUILD_S3=""; }
 	allowed fix || return 0
 
@@ -3288,6 +3383,7 @@ cleanup() {
 	delete_api_key
 	[[ -z "$FETCH_TMP" ]] || rm -f "$FETCH_TMP"
 	[[ -z "$BUILD_S3" ]] || aws s3 rm --region "${BUILD_S3_REGION:-$REGION}" --only-show-errors "$BUILD_S3" 2>/dev/null
+	[[ -z "$BUILD_STAGE" ]] || build_unstage
 	[[ -z "$RESP_DIR" ]] || rm -rf "$RESP_DIR"
 	[[ -z "$RUN_LOG" ]] || printf '%s# finished: %s, exit %s%s\n' "$MARK" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 		"$rc" "$( ((rc > 128)) && echo ' (interrupted)')"
