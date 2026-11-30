@@ -66,7 +66,7 @@
               </label>
             </div>
             <div class="hint" id="add-models" hidden></div>
-            <p class="hint" id="add-find-msg">Finds the organization's AI gateways in the Region below (us-east-1 and us-east-2 when it is empty) with this machine's AWS
+            <p class="hint" id="add-find-msg">Finds the organization's AI gateways in the Region below (the default regions when it is empty: us-east-1 and us-east-2, unless AIGW_FETCH_REGIONS names others) with this machine's AWS
               credentials, then reads the config of the one you pick (from its Secrets Manager secret, else from the gateway
               node) and saves it in the config folder. <strong>Find through Capella</strong> is a second way to find them: it signs in to
               the Capella control plane with the Capella login below and this password (or CP_USER and CP_PASSWORD from .env) and lists

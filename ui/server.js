@@ -296,7 +296,15 @@ function fromParts(raw, tenantId = '') {
 // extraEnv carries a secret (CP_PASSWORD) to the script without putting it on a command line.
 function doctor(args, timeout = 180000, extraEnv = null) {
   return new Promise((resolve) => {
-    const opts = { timeout, maxBuffer: 4 * 1024 * 1024, ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}) };
+    const opts = { timeout, maxBuffer: 4 * 1024 * 1024 };
+    if (extraEnv) {
+      // Only the secrets given here reach the script: a session token or password the server
+      // was started with would otherwise sign the lookup in as someone else.
+      opts.env = { ...process.env };
+      for (const s of SECRETS) delete opts.env[s];
+      delete opts.env.CP_JWT;
+      Object.assign(opts.env, extraEnv);
+    }
     execFile('bash', [SCRIPT, ...args, '--no-log'], opts, (err, stdout, stderr) => {
       const lines = `${stdout}\n${stderr}`.split('\n').map((l) => l.trim()).filter(Boolean);
       resolve({ ok: !err, lines });
@@ -331,7 +339,14 @@ async function findGateways(body) {
     const m = l.match(/^UNSEARCHED (\S+) ?(.*)$/);
     return m ? [{ region: m[1], error: m[2] }] : [];
   });
-  return { id: from.id, cpUrl: from.cpUrl, gateways, unsearched };
+  // REGIONS <the regions searched>: the script's own list (AIGW_FETCH_REGIONS may change it).
+  const searched = (lines.find((l) => l.startsWith('REGIONS ')) || '').split(/\s+/).slice(1).filter((r) => OPTIONS.region[1].test(r));
+  return { id: from.id, cpUrl: from.cpUrl, gateways, unsearched, searched };
+}
+
+// defaultFetchRegions: where the script looks when no region is given (its own default).
+function defaultFetchRegions() {
+  return (process.env.AIGW_FETCH_REGIONS || 'us-east-1 us-east-2').split(/\s+/).filter(Boolean);
 }
 
 // findModels: the second way to find a tenant's gateways: its models, from the Capella
@@ -357,7 +372,10 @@ async function findModels(body) {
   const models = lines.flatMap((l) => {
     const m = l.match(/^MODEL (\S+) (\S+) (\S+) (\S+) (.+)$/);
     const val = (v) => (v !== '-' ? v : '');
-    return m ? [{ region: val(m[1]), status: val(m[2]), endpoint: /^https?:\/\/[\w.:/-]+$/.test(m[3]) ? m[3] : '', id: val(m[4]), name: m[5] }] : [];
+    if (!m) return [];
+    // Capella may give the endpoint without a scheme: https, as the inference path reads it.
+    const ep = val(m[3]) && !/^https?:\/\//.test(m[3]) ? `https://${m[3]}` : val(m[3]);
+    return [{ region: val(m[1]), status: val(m[2]), endpoint: /^https?:\/\/[\w.:/-]+$/.test(ep) ? ep : '', id: val(m[4]), name: m[5] }];
   });
   // One gateway per region and endpoint, with the models it serves.
   const byKey = new Map();
@@ -367,7 +385,7 @@ async function findModels(body) {
     if (!byKey.has(key)) byKey.set(key, { region: m.region, url: m.endpoint, models: [] });
     byKey.get(key).models.push({ name: m.name, status: m.status });
   }
-  return { id: from.id, cpUrl, user, models, gateways: [...byKey.values()].sort((a, b) => a.region.localeCompare(b.region)) };
+  return { id: from.id, cpUrl, user, models, defaultRegions: defaultFetchRegions(), gateways: [...byKey.values()].sort((a, b) => a.region.localeCompare(b.region)) };
 }
 
 // addFetchedSandbox: add a sandbox whose config the script fetches from AWS: from the

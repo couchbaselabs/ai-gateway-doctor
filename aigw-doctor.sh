@@ -633,7 +633,18 @@ fi
 
 step_aws() {
 	step "0. AWS credentials"
-	if ! CALLER=$(run check aws sts get-caller-identity --region "$REGION" --query Arn --output text); then
+	# Bounded, like the gateway search: an STS endpoint that does not answer fails within
+	# seconds. Without --region, a --from lookup also asks through its search regions, so the
+	# search does not depend on one endpoint.
+	local r regions="$REGION" ok=false
+	if $FETCH && ! $REGION_SET; then regions="$FETCH_REGIONS $REGION"; fi
+	for r in $regions; do
+		if CALLER=$(AWS_MAX_ATTEMPTS=2 run check aws sts get-caller-identity --region "$r" --cli-connect-timeout 10 --cli-read-timeout 30 --query Arn --output text); then
+			ok=true
+			break
+		fi
+	done
+	if ! $ok; then
 		fail "AWS credentials missing or expired; refresh them (e.g. aws sso login, or re-export the session) and re-run"
 		hint "profile ${AWS_PROFILE:-default} was used; check with: aws sts get-caller-identity --region $REGION${AWS_PROFILE:+ --profile $AWS_PROFILE}, or pass --aws-profile NAME"
 		exit 1
@@ -754,6 +765,7 @@ step_fetch_config() {
 			# region, instance, ASG, then the details: public DNS, private IP, type, launch time
 			awk -F'\t' '{printf "   GATEWAY %s %s %s %s %s %s %s\n", $1, $2, $3, $4, $5, $6, $7}' <<<"$rows"
 			awk -F'\t' '{printf "   UNSEARCHED %s %s\n", $1, $2}' "$GATEWAY_ERRS"
+			printf '   REGIONS %s\n' "$regions"
 			exit 0
 		fi
 		# Regions that could not be searched (no permission there, throttling): the list may
@@ -2195,7 +2207,7 @@ step_list_models() {
 		return 0
 	fi
 	jq -r '.[] | ["   MODEL", (.modelConfig.cloudConfig.region.name // "-"), (.modelConfig.status // "-" | gsub("\\s"; "_")),
-		(.network.endpoint // "-" | if . == "" then "-" else . end), (.id // .modelConfig.id // "-"),
+		(.network.endpoint // "-" | if . == "" then "-" elif test("^https?://") then . else "https://" + . end), (.id // .modelConfig.id // "-"),
 		(.modelConfig.modelName // .name // "-")] | join(" ")' <<<"$CP_MODELS"
 	pass "control plane: $n model(s) in $CP_ORG; gateway endpoints: $(jq -r '[.[] | select((.network.endpoint // "") != "") |
 		"\(.modelConfig.cloudConfig.region.name // "?") \(.network.endpoint)"] | unique | join(", ") | if . == "" then "none yet" else . end' <<<"$CP_MODELS")"

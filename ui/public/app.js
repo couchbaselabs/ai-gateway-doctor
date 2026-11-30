@@ -1011,7 +1011,7 @@ function updateAddVisibility() {
 
 const FIND_HINT = $('add-find-msg').textContent;
 let foundGateways = []; // [{ region, instance, asg }] for the URL or id last looked up
-let foundFor = '';
+let foundFor = ''; // lookupKey() of the lookup the list came from
 let autoFilled = {}; // field -> the value the last lookup put there
 
 function setGateways(list) {
@@ -1024,6 +1024,22 @@ function setGateways(list) {
 
 // findGateways: look up the organization's gateways; fills region, tenant id and control
 // plane URL when they are empty. Returns the list, or null after showing an error.
+// lookupKey: what a gateway list belongs to: the URL or id and the tenant id, which names
+// the organization when the URL does not (a Fleet Manager URL).
+function lookupKey() {
+  return `${addForm.elements.from.value.trim()}\n${addForm.elements.tenantId.value.trim()}`;
+}
+// A found list is for one organization: changing the URL or the tenant id drops it.
+for (const name of ['from', 'tenantId']) {
+  addForm.elements[name].addEventListener('input', () => {
+    if (foundFor && foundFor !== lookupKey()) {
+      foundFor = '';
+      setGateways([]);
+      $('add-find-msg').textContent = 'The organization changed: find its gateways again.';
+    }
+  });
+}
+
 async function findGateways() {
   const from = addForm.elements.from.value.trim();
   const msg = $('add-find-msg');
@@ -1032,11 +1048,11 @@ async function findGateways() {
     return null;
   }
   // The Region field narrows the search. A value the last lookup filled in is not a choice
-  // of the user's, so it does not narrow the next one. Without it: us-east-1 and us-east-2.
+  // of the user's, so it does not narrow the next one. Without it: the default regions.
   const typed = addForm.elements.region.value.trim();
   const region = typed && typed !== autoFilled.region ? typed : '';
   $('add-find').disabled = true;
-  msg.textContent = `Looking for AI gateways in ${region || 'us-east-1 and us-east-2'}…`;
+  msg.textContent = `Looking for AI gateways in ${region || 'the default regions'}…`;
   let resp; let data;
   try {
     resp = await fetch('/api/gateways', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, region, tenantId: addForm.elements.tenantId.value.trim() }) });
@@ -1050,7 +1066,6 @@ async function findGateways() {
     msg.textContent = data.error || 'the lookup failed';
     return null;
   }
-  foundFor = from;
   setGateways(data.gateways);
   // A field the last lookup filled follows this lookup; one the user typed is left alone.
   const f = addForm.elements;
@@ -1064,9 +1079,10 @@ async function findGateways() {
   fill('cpUrl', data.cpUrl || '');
   fill('tenantId', data.cpUrl ? data.id : ''); // a URL names the organization
   syncGatewayRegion();
+  foundFor = lookupKey(); // after the tenant id was filled in: that is the organization looked up
   const missed = (data.unsearched || []).map((u) => u.region).join(', ');
   msg.textContent = (data.gateways.length === 1 ? 'Found one AI gateway.' : `Found ${data.gateways.length} AI gateways: pick the one for this sandbox.`)
-    + (region ? '' : ' Searched us-east-1 and us-east-2; for another region, type it in Region and search again.')
+    + (region ? '' : ` Searched ${(data.searched || []).join(' and ') || 'the default regions'}; for another region, type it in Region and search again.`)
     + (missed ? ` Could not search ${missed}, so the list may be incomplete.` : '');
   updateAddVisibility();
   return data.gateways;
@@ -1138,7 +1154,7 @@ async function findThroughCapella() {
   if (regions.length === 1) {
     f.region.value = regions[0];
     autoFilled.region = ''; // a region to search, as if typed
-  } else if (regions.some((r) => r !== 'us-east-1' && r !== 'us-east-2')) {
+  } else if (regions.some((r) => !(data.defaultRegions || []).includes(r))) {
     msg.textContent = `Models are served in ${regions.join(', ')}. Type the Region of the gateway you want and press Find gateways.`;
     return;
   }
@@ -1168,7 +1184,7 @@ addForm.addEventListener('submit', async (e) => {
     const from = f.from.value.trim();
     // Not looked up yet (or the URL changed): find the gateways now. One is used as it is;
     // with several the user picks first.
-    if (foundFor !== from || !foundGateways.length) {
+    if (foundFor !== lookupKey() || !foundGateways.length) {
       const list = await findGateways();
       if (!list) return;
       if (list.length > 1) {
