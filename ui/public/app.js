@@ -984,7 +984,9 @@ function showAdd(show) {
     addForm.reset();
     setGateways([]);
     foundFor = '';
+    lookupSeq += 1; // an answer still on its way belongs to the form as it was
     autoFilled = {};
+    $('add-models').hidden = true;
     $('add-find-msg').textContent = FIND_HINT;
     $('add-error').textContent = '';
     updateAddVisibility();
@@ -1012,7 +1014,8 @@ function updateAddVisibility() {
 
 const FIND_HINT = $('add-find-msg').textContent;
 let foundGateways = []; // [{ region, instance, asg }] for the URL or id last looked up
-let foundFor = '';
+let foundFor = ''; // lookupKey() of the lookup the list came from
+let lookupSeq = 0; // counts lookups and form resets: an answer to an older one is dropped
 let autoFilled = {}; // field -> the value the last lookup put there
 
 function setGateways(list) {
@@ -1020,10 +1023,36 @@ function setGateways(list) {
   const select = $('add-gateway');
   select.replaceChildren(...list.map((g, i) => el('option', { value: String(i) }, `${g.region}  ·  ${g.asg}  ·  ${g.instance}`)));
   $('add-gateway-label').hidden = list.length === 0;
+  showGatewayDetails();
 }
 
 // findGateways: look up the organization's gateways; fills region, tenant id and control
 // plane URL when they are empty. Returns the list, or null after showing an error.
+// lookupKey: what a gateway list belongs to: the URL or id and the tenant id, which names
+// the organization when the URL does not (a Fleet Manager URL).
+function lookupKey() {
+  return `${addForm.elements.from.value.trim()}\n${addForm.elements.tenantId.value.trim()}`;
+}
+// A found list is for one organization: changing the URL or the tenant id drops it.
+for (const name of ['from', 'tenantId']) {
+  addForm.elements[name].addEventListener('input', () => {
+    // A new URL may be another environment: what the last lookup filled in (control plane
+    // URL, tenant id) belongs to the old one and is cleared; a typed value stays.
+    if (name === 'from') {
+      for (const k of ['cpUrl', 'tenantId']) {
+        const field = addForm.elements[k];
+        if (autoFilled[k] && field.value.trim() === autoFilled[k]) field.value = '';
+        autoFilled[k] = '';
+      }
+    }
+    if (foundFor && foundFor !== lookupKey()) {
+      foundFor = '';
+      setGateways([]);
+      $('add-find-msg').textContent = 'The organization changed: find its gateways again.';
+    }
+  });
+}
+
 async function findGateways() {
   const from = addForm.elements.from.value.trim();
   const msg = $('add-find-msg');
@@ -1031,22 +1060,35 @@ async function findGateways() {
     msg.textContent = 'Paste the Capella URL of the organization (it has ?oid=<org id>), or the organization id.';
     return null;
   }
+  // The Region field narrows the search. A value the last lookup filled in is not a choice
+  // of the user's, so it does not narrow the next one. Without it: the default regions.
+  const typed = addForm.elements.region.value.trim();
+  const region = typed && typed !== autoFilled.region ? typed : '';
   $('add-find').disabled = true;
-  msg.textContent = 'Looking for AI gateways in every AWS region…';
+  msg.textContent = `Looking for AI gateways in ${region || 'the default regions'}…`;
+  // What this lookup is for. If the URL or tenant id changes, the form is reset or another
+  // lookup starts before the answer comes, the answer is for something else and is dropped.
+  const asked = lookupKey();
+  const seq = (lookupSeq += 1);
   let resp; let data;
   try {
-    resp = await fetch('/api/gateways', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from }) });
+    resp = await fetch('/api/gateways', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, region, tenantId: addForm.elements.tenantId.value.trim() }) });
     data = await resp.json();
   } catch (err) {
     data = { error: err.message };
   }
   $('add-find').disabled = false;
+  if (seq !== lookupSeq) return null; // a newer lookup or a reset owns the form now
+  if (lookupKey() !== asked) {
+    setGateways([]);
+    msg.textContent = 'The organization changed while the lookup ran: find its gateways again.';
+    return null;
+  }
   if (!resp?.ok) {
     setGateways([]);
     msg.textContent = data.error || 'the lookup failed';
     return null;
   }
-  foundFor = from;
   setGateways(data.gateways);
   // A field the last lookup filled follows this lookup; one the user typed is left alone.
   const f = addForm.elements;
@@ -1060,21 +1102,104 @@ async function findGateways() {
   fill('cpUrl', data.cpUrl || '');
   fill('tenantId', data.cpUrl ? data.id : ''); // a URL names the organization
   syncGatewayRegion();
+  foundFor = lookupKey(); // after the tenant id was filled in: that is the organization looked up
   const missed = (data.unsearched || []).map((u) => u.region).join(', ');
   msg.textContent = (data.gateways.length === 1 ? 'Found one AI gateway.' : `Found ${data.gateways.length} AI gateways: pick the one for this sandbox.`)
+    + (region ? '' : ` Searched ${(data.searched || []).join(' and ') || 'the default regions'}; for another region, type it in Region and search again.`)
     + (missed ? ` Could not search ${missed}, so the list may be incomplete.` : '');
   updateAddVisibility();
   return data.gateways;
 }
 
+// showGatewayDetails: the picked gateway's URL and instance details, under the list.
+function showGatewayDetails() {
+  const g = foundGateways[Number($('add-gateway').value)];
+  const box = $('add-gateway-details');
+  box.hidden = !g;
+  if (!g) return;
+  const started = g.launched ? new Date(g.launched) : null;
+  box.replaceChildren(
+    el('div', {}, el('strong', {}, 'Gateway URL: '), g.url || 'no public DNS name (reached through its load balancer)'),
+    el('div', {}, [`Instance ${g.instance}`, g.type, g.privateIp && `private IP ${g.privateIp}`,
+      started && !Number.isNaN(started.getTime()) && `started ${started.toLocaleString()}`].filter(Boolean).join('  ·  ')),
+    el('div', {}, `Auto Scaling group ${g.asg}  ·  ${g.region}`));
+}
+
 function syncGatewayRegion() {
+  showGatewayDetails();
   const g = foundGateways[Number($('add-gateway').value)];
   if (g) {
     addForm.elements.region.value = g.region;
     autoFilled.region = g.region;
   }
 }
+// findThroughCapella: the second way to find the gateways: the organization's models from
+// the Capella control plane, with the gateway URL of each region. It needs the Capella login
+// and password (typed, or CP_USER and CP_PASSWORD from .env). The AWS instance, which the
+// config fetch needs, is then looked up in the region the models are served from.
+async function findThroughCapella() {
+  const f = addForm.elements;
+  const msg = $('add-find-msg');
+  const box = $('add-models');
+  const from = f.from.value.trim();
+  if (!from) {
+    msg.textContent = 'Paste the Capella URL of the organization (it has ?oid=<org id>) first.';
+    return;
+  }
+  $('add-find-cp').disabled = true;
+  msg.textContent = 'Signing in to Capella and listing the organization\'s models…';
+  const asked = lookupKey();
+  const seq = (lookupSeq += 1);
+  let resp; let data;
+  try {
+    resp = await fetch('/api/models', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from, tenantId: f.tenantId.value.trim(), cpUrl: f.cpUrl.value.trim(), cpUser: f.cpUser.value.trim(), cpPassword: f.cpPassword.value, insecureTls: f.cpInsecure.checked }),
+    });
+    data = await resp.json();
+  } catch (err) {
+    data = { error: err.message };
+  }
+  $('add-find-cp').disabled = false;
+  // The same guard as findGateways: nothing of a stale answer is shown or acted on.
+  if (seq !== lookupSeq) return;
+  if (lookupKey() !== asked) {
+    box.hidden = true;
+    msg.textContent = 'The organization changed while the lookup ran: find its gateways again.';
+    return;
+  }
+  if (!resp?.ok) {
+    box.hidden = true;
+    msg.textContent = data.error || 'the Capella lookup failed';
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    el('div', {}, el('strong', {}, `${data.models.length} model(s) in Capella, signed in as ${data.user}`)),
+    ...data.gateways.map((g) => el('div', {},
+      el('strong', {}, `${g.region}: `), g.url || 'no gateway URL yet',
+      el('div', {}, g.models.map((m) => (m.status ? `${m.name} (${m.status})` : m.name)).join(', ')))));
+  // Filled in from the answer, and remembered as filled in: a later change of the URL
+  // clears them again (a typed value is left alone).
+  for (const [name, value] of [['cpUrl', data.cpUrl], ['tenantId', data.id]]) {
+    if (!f[name].value.trim()) {
+      f[name].value = value;
+      autoFilled[name] = value;
+    }
+  }
+  // The models say where the gateway runs: look for its instance there.
+  const regions = [...new Set(data.gateways.map((g) => g.region))];
+  if (regions.length === 1) {
+    f.region.value = regions[0];
+    autoFilled.region = ''; // a region to search, as if typed
+  } else if (regions.some((r) => !(data.defaultRegions || []).includes(r))) {
+    msg.textContent = `Models are served in ${regions.join(', ')}. Type the Region of the gateway you want and press Find gateways.`;
+    return;
+  }
+  await findGateways();
+}
 $('add-find').addEventListener('click', findGateways);
+$('add-find-cp').addEventListener('click', findThroughCapella);
 $('add-gateway').addEventListener('change', syncGatewayRegion);
 
 $('add-btn').addEventListener('click', () => showAdd(true));
@@ -1097,7 +1222,7 @@ addForm.addEventListener('submit', async (e) => {
     const from = f.from.value.trim();
     // Not looked up yet (or the URL changed): find the gateways now. One is used as it is;
     // with several the user picks first.
-    if (foundFor !== from || !foundGateways.length) {
+    if (foundFor !== lookupKey() || !foundGateways.length) {
       const list = await findGateways();
       if (!list) return;
       if (list.length > 1) {
