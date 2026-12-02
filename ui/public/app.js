@@ -19,6 +19,11 @@ const SECRET_FIELDS = { cpPassword: 'CP_PASSWORD', apiKey: 'AIGW_API_KEY' };
 const RANK = { fail: 3, warn: 2, pass: 1, skip: 0 };
 
 let sandboxes = [];
+// The deployment environments (Sandbox, Dev, Stage, Production) with their URLs from .env;
+// the tab chosen in the left pane decides which gateways are listed.
+let environments = [];
+const ENV_KEY = 'aigw-doctor-env';
+let selectedEnv = localStorage.getItem(ENV_KEY) || '';
 let customRun = null;
 // The selected sandbox comes from the URL (#my-sandbox, so it can be bookmarked), else the last one used.
 let selected = decodeURIComponent(location.hash.slice(1)) || localStorage.getItem(SELECTED_KEY) || CUSTOM;
@@ -32,6 +37,9 @@ let renderQueued = false;
 async function loadSandboxes() {
   const data = await (await fetch('/api/sandboxes')).json();
   sandboxes = data.sandboxes;
+  environments = data.environments || [];
+  // The tab follows the selected gateway; a custom run stays in the tab last chosen.
+  selectedEnv = current()?.env || envById(selectedEnv).id;
   sandboxDomain = data.sandboxDomain || '';
   customRun = data.custom.run;
   renderNav(data);
@@ -40,6 +48,21 @@ async function loadSandboxes() {
 
 function current() {
   return sandboxes.find((s) => s.name === selected);
+}
+
+function envById(id) {
+  return environments.find((e) => e.id === id) || environments[0] || { id: 'sandbox', label: 'Sandbox', nodeAccess: true };
+}
+
+// currentEnv: the environment of the selected gateway, or of the chosen tab for a custom run.
+function currentEnv() {
+  return envById(current()?.env || selectedEnv);
+}
+
+// editKey: where the form's edits are kept in the browser: per gateway, and per
+// environment for a custom run (its URLs differ from one environment to the next).
+function editKey() {
+  return selected === CUSTOM && selectedEnv && selectedEnv !== 'sandbox' ? `${CUSTOM}:${selectedEnv}` : selected;
 }
 
 function ago(ts) {
@@ -89,8 +112,89 @@ function showVersion(text, live) {
     : 'AI Gateway version: not checked yet');
 }
 
+// renderEnv: the environment tabs, and the chosen environment's links, note and URL fields.
+let envBoxFor = null; // the environment the URL fields were last filled for
+let envShape = '';
+
+function renderEnv() {
+  const env = envById(selectedEnv);
+  // Rebuilt only when something changed, so a focused tab keeps the focus between refreshes.
+  const shape = JSON.stringify([env.id, environments, sandboxes.map((x) => x.env)]);
+  if (shape === envShape) return;
+  envShape = shape;
+  $('env-tabs').replaceChildren(...environments.map((e) => {
+    const count = sandboxes.filter((s) => s.env === e.id).length;
+    const button = el('button', {
+      type: 'button', role: 'tab', class: `env-tab${e.id === env.id ? ' active' : ''}`,
+      'aria-selected': String(e.id === env.id), title: `${e.label}: ${count} saved`,
+    }, e.label);
+    button.addEventListener('click', () => pickEnv(e.id));
+    return button;
+  }));
+  const sandbox = env.id === 'sandbox';
+  $('list-title').textContent = sandbox ? 'Sandboxes' : `${env.label} gateways`;
+  $('add-btn').textContent = sandbox ? '+ Add sandbox' : `+ Add ${env.label} gateway`;
+  for (const [id, url] of [['env-ui-link', env.uiUrl], ['env-fm-link', env.fmUrl]]) {
+    $(id).hidden = !url;
+    if (url) $(id).href = url;
+  }
+  const notes = [];
+  if (env.invalid?.length) notes.push(`${env.invalid.join(' and ')} in .env cannot be used: it must be an https:// URL without spaces or quotes.`);
+  if (!env.uiUrl && !sandbox) notes.push(`Set the ${env.label} Capella URL under Environment URLs to find its gateways.`);
+  if (!env.nodeAccess) notes.push(`${env.label} gives no access to its nodes: only the models are checked (no infra checks, terminals or build install).`);
+  $('env-note').hidden = !notes.length;
+  $('env-note').textContent = notes.join(' ');
+  $('env-urls-hint').textContent = sandbox
+    ? 'Optional: the Capella URL of one sandbox (https://ui.<name>.<domain>/). Its domain gives the links of the others.'
+    : `Saved as ENV_${env.id.toUpperCase()}_UI_URL and ENV_${env.id.toUpperCase()}_FM_URL. The control plane URL follows from the Capella URL${env.cpUrl ? `: ${env.cpUrl}` : ''}.`;
+  if (envBoxFor !== env.id) {
+    envBoxFor = env.id;
+    $('env-ui-url').value = env.uiUrl || '';
+    $('env-fm-url').value = env.fmUrl || '';
+    $('env-msg').textContent = '';
+    $('env-urls').open = !sandbox && !env.uiUrl;
+  }
+}
+
+// pickEnv: switch to an environment's tab and select its first gateway (else a custom run).
+// The gateway last chosen in each tab is remembered, so coming back to a tab shows it again.
+const ENV_LAST_KEY = 'aigw-doctor-env-last';
+
+function pickEnv(id) {
+  selectedEnv = id;
+  localStorage.setItem(ENV_KEY, id);
+  const last = storedMap(ENV_LAST_KEY)[id];
+  const mine = sandboxes.filter((s) => s.env === id);
+  select(last === CUSTOM ? CUSTOM : (mine.find((s) => s.name === last) || mine[0])?.name || CUSTOM);
+}
+
+$('env-save').addEventListener('click', async () => {
+  const id = selectedEnv;
+  $('env-msg').textContent = 'saving…';
+  try {
+    const resp = await fetch('/api/environments/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, uiUrl: $('env-ui-url').value.trim(), fmUrl: $('env-fm-url').value.trim() }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      $('env-msg').textContent = data.error || `not saved (HTTP ${resp.status})`;
+      return;
+    }
+    envBoxFor = null; // show the values as saved
+    await loadSandboxes();
+    fillForm();
+    $('env-msg').textContent = 'saved to .env';
+  } catch (err) {
+    // The server is not running, or something else answered in its place.
+    $('env-msg').textContent = `not saved: ${err.message}`;
+  }
+});
+
 function renderNav(data) {
-  const items = sandboxes.map((s) => navItem(s.name, s.label, s.values.region || '', s.run));
+  renderEnv();
+  const items = sandboxes.filter((s) => s.env === selectedEnv).map((s) => navItem(s.name, s.label, s.values.region || '', s.run));
   items.push(navItem(CUSTOM, 'Custom run', 'not from .env', customRun));
   $('sandbox-list').replaceChildren(...items);
   const run = selected === CUSTOM ? customRun : current()?.run;
@@ -106,6 +210,9 @@ function select(name) {
   configLoadedFor = null;
   if (!addForm.hidden) showAdd(false);
   selected = name;
+  if (current()) selectedEnv = current().env;
+  localStorage.setItem(ENV_KEY, selectedEnv);
+  if (selectedEnv) localStorage.setItem(ENV_LAST_KEY, JSON.stringify({ ...storedMap(ENV_LAST_KEY), [selectedEnv]: name }));
   viewing = '';
   cleared = false;
   skipRunId = null;
@@ -295,7 +402,7 @@ function renderConfig(c) {
 // ---------- Couchbase console (middle pane) ----------
 
 function consoleBody(extra) {
-  return { sandbox: sandboxParam(), config: form.elements.config.value.trim(), region: form.elements.region.value.trim(), ...extra };
+  return { sandbox: sandboxParam(), environment: selectedEnv, config: form.elements.config.value.trim(), region: form.elements.region.value.trim(), ...extra };
 }
 
 async function consoleCall(extra) {
@@ -1002,7 +1109,10 @@ const addForm = $('add-form');
 function showAdd(show) {
   addForm.hidden = !show;
   form.hidden = show;
-  form.previousElementSibling.hidden = show; // the run form's heading
+  // The run form's heading and bars make way for the add form.
+  for (const node of [$('form-title').parentElement, $('version-bar'), $('links-bar')]) node.hidden = show;
+  $('console-bar').hidden = show;
+  if (!show) applyEnvironment(); // what the environment allows decides again
   if (show) {
     addForm.reset();
     setGateways([]);
@@ -1012,6 +1122,18 @@ function showAdd(show) {
     $('add-models').hidden = true;
     $('add-find-msg').textContent = FIND_HINT;
     $('add-error').textContent = '';
+    // The environment gives the starting point: its console URL finds the gateways, and
+    // without node access the config is the one downloaded from Fleet Manager.
+    const env = envById(selectedEnv);
+    $('add-title').textContent = env.id === 'sandbox' ? 'Add a sandbox' : `Add a ${env.label} gateway`;
+    addForm.elements.name.placeholder = env.id === 'sandbox' ? 'my-sandbox' : `${env.id}-us-east-1`;
+    addForm.elements.label.placeholder = env.id === 'sandbox' ? 'My sandbox' : `${env.label} us-east-1`;
+    if (env.id !== 'sandbox') {
+      addForm.elements.from.value = env.uiUrl || '';
+      addForm.elements.cpUrl.value = env.cpUrl || '';
+      addForm.elements.tenantId.value = env.orgId || '';
+    }
+    if (!env.nodeAccess) addForm.querySelector('input[name="configSource"][value="upload"]').checked = true;
     updateAddVisibility();
     addForm.elements.name.focus();
   }
@@ -1026,10 +1148,11 @@ function updateAddVisibility() {
   addForm.querySelector('.config-later').hidden = source !== 'later';
   const name = addForm.elements.name.value.trim();
   $('add-prefix').textContent = `${name ? name.toUpperCase().replace(/[^A-Z0-9]/g, '_') : '<NAME>'}_*`;
-  const fm = fleetManagerUrl(addForm.elements.cpUrl.value.trim(), name, '');
+  const env = envById(selectedEnv);
+  const fm = env.id === 'sandbox' ? fleetManagerUrl(addForm.elements.cpUrl.value.trim(), name, '') : env.fmUrl;
   for (const a of addForm.querySelectorAll('.fm-link')) {
     a.href = fm || '#';
-    a.textContent = fm || 'https://fm.<sandbox>.<domain>/';
+    a.textContent = fm || (env.id === 'sandbox' ? 'https://fm.<sandbox>.<domain>/' : `set the ${env.label} Fleet Manager URL under Environment URLs`);
   }
 }
 
@@ -1075,6 +1198,18 @@ for (const name of ['from', 'tenantId']) {
     }
   });
 }
+
+// In a Dev, Stage or Production tab the control plane URL names the organization: while
+// it is still the environment's own URL, it follows the tenant id typed here.
+addForm.elements.tenantId.addEventListener('input', () => {
+  const env = envById(selectedEnv);
+  const field = addForm.elements.cpUrl;
+  if (env.id === 'sandbox' || !env.cpBase) return;
+  const own = field.value.trim().replace(/\/+$/, '');
+  if (own && own !== env.cpBase && !own.startsWith(`${env.cpBase}/v2/organizations/`)) return; // typed by hand
+  const id = addForm.elements.tenantId.value.trim();
+  field.value = /^[0-9a-fA-F-]{8,64}$/.test(id) ? `${env.cpBase}/v2/organizations/${id}` : env.cpBase;
+});
 
 async function findGateways() {
   const from = addForm.elements.from.value.trim();
@@ -1234,7 +1369,7 @@ addForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   $('add-error').textContent = '';
   const f = addForm.elements;
-  const body = {};
+  const body = { environment: selectedEnv };
   // Read after any lookup below has finished, so its values are the ones saved.
   const readFields = () => {
     for (const k of ['name', 'label', 'region', 'tenantId', 'cpUrl', 'cpUser', 'models']) body[k] = f[k].value.trim();
@@ -1320,6 +1455,16 @@ function setFmLinks(scope, url) {
 function updateFmLink() {
   const cpUrl = form.elements.cpUrl.value.trim();
   const name = selected === CUSTOM ? '' : selected;
+  const env = currentEnv();
+  $('links-label').textContent = env.label;
+  if (env.id !== 'sandbox') {
+    // One console and Fleet Manager per environment: nothing is guessed from the gateway.
+    const fm = current()?.values.fmUrl || env.fmUrl || '';
+    const ui = current()?.values.uiUrl || env.uiUrl || '';
+    setFmLinks(form, fm);
+    showLinks(ui, fm, `set the ${env.label} URLs under Environment URLs to get links`);
+    return;
+  }
   const fm = fleetManagerUrl(cpUrl, name, current()?.values.fmUrl);
   const ui = sandboxUrl('ui', cpUrl, name, current()?.values.uiUrl);
   setFmLinks(form, fm);
@@ -1359,7 +1504,7 @@ async function lookupLinks(name) {
     return;
   }
   showLinks(data.ui, data.fm, '');
-  if (!form.elements.cpUrl.value) form.elements.cpUrl.placeholder = `found: ${data.cpUrl}/v2/organizations/<org id>`;
+  if (data.cpUrl && !form.elements.cpUrl.value) form.elements.cpUrl.placeholder = `found: ${data.cpUrl}/v2/organizations/<org id>`;
 }
 
 // ---------- form (middle) ----------
@@ -1389,8 +1534,8 @@ function probeChoices() {
 function saveProbes() {
   const all = probeChoices();
   const mine = PROBES.filter((p) => form.elements[p].checked);
-  if (mine.length) all[selected] = mine;
-  else delete all[selected];
+  if (mine.length) all[editKey()] = mine;
+  else delete all[editKey()];
   localStorage.setItem(PROBES_KEY, JSON.stringify(all));
 }
 
@@ -1407,18 +1552,40 @@ function setRadio(name, value) {
   if (input) input.checked = true;
 }
 
-// baseline: the form values .env gives the selected sandbox.
+// baseline: the form values .env gives the selected sandbox. A custom run starts from its
+// environment: the control plane URL, and models-only with a Capella key without node access.
 function baseline() {
-  return { ...RADIOS, ...(current()?.values || {}) };
+  const env = currentEnv();
+  const custom = current() ? {} : {
+    ...(env.id !== 'sandbox' && env.cpUrl ? { cpUrl: env.cpUrl } : {}),
+    ...(env.nodeAccess ? {} : { scope: 'inference', keySource: 'capella' }),
+  };
+  return { ...RADIOS, ...custom, ...(current()?.values || {}) };
+}
+
+// applyEnvironment: what the environment allows. Without node access only the models can
+// be checked: the other scopes, the build install, the Couchbase console and the terminals
+// go away (the server refuses them too).
+function applyEnvironment() {
+  const env = currentEnv();
+  const nodes = env.nodeAccess;
+  for (const input of form.querySelectorAll('input[name="scope"]')) input.disabled = !nodes && input.value !== 'inference';
+  if (!nodes) setRadio('scope', 'inference');
+  $('scope-note').hidden = nodes;
+  $('scope-note').textContent = nodes ? '' : `${env.label}: the nodes cannot be reached, so only the models are checked.`;
+  $('build-section').hidden = !nodes;
+  $('console-bar').hidden = !nodes;
+  document.querySelector('.tab[data-tab="terminals"]').hidden = !nodes;
+  if (!nodes && tab === 'terminals') document.querySelector('.tab[data-tab="results"]').click();
 }
 
 // fillForm: .env values for the selected sandbox, then your saved edits on top.
 function fillForm() {
   const sb = current();
-  const values = { ...baseline(), ...(edits()[selected] || {}) };
+  const values = { ...baseline(), ...(edits()[editKey()] || {}) };
   for (const f of TEXT_FIELDS) form.elements[f].value = values[f] || '';
   for (const r of Object.keys(RADIOS)) setRadio(r, values[r]);
-  const probes = probeChoices()[selected] || [];
+  const probes = probeChoices()[editKey()] || [];
   for (const p of PROBES) form.elements[p].checked = probes.includes(p);
   for (const [field, key] of Object.entries(SECRET_FIELDS)) {
     form.elements[field].value = '';
@@ -1432,6 +1599,7 @@ function fillForm() {
   updateEditButtons();
   $('save-env-msg').hidden = true;
   $('form-error').textContent = '';
+  applyEnvironment();
   updateVisibility();
   updateFmLink();
 }
@@ -1443,8 +1611,8 @@ function saveEdits() {
   const mine = {};
   for (const f of TEXT_FIELDS) if (form.elements[f].value !== (base[f] || '')) mine[f] = form.elements[f].value;
   for (const r of Object.keys(RADIOS)) if (radio(r) !== base[r]) mine[r] = radio(r);
-  if (Object.keys(mine).length) all[selected] = mine;
-  else delete all[selected];
+  if (Object.keys(mine).length) all[editKey()] = mine;
+  else delete all[editKey()];
   localStorage.setItem(EDITS_KEY, JSON.stringify(all));
   saveProbes();
   updateEditButtons();
@@ -1454,9 +1622,9 @@ function saveEdits() {
 // it (or a password/API key was typed, which Save can store).
 function updateEditButtons() {
   const sb = current();
-  const changed = Boolean(edits()[selected]);
+  const changed = Boolean(edits()[editKey()]);
   const secret = Boolean(form.elements.cpPassword.value || form.elements.apiKey.value);
-  $('reset-btn').hidden = !sb || !(changed || probeChoices()[selected]);
+  $('reset-btn').hidden = !sb || !(changed || probeChoices()[editKey()]);
   $('delete-btn').hidden = !sb;
   $('save-env-btn').hidden = !sb || (!changed && !secret);
 }
@@ -1529,7 +1697,7 @@ function formBody() {
   const scope = radio('scope');
   const key = radio('keySource');
   const models = scope !== 'infra';
-  const body = { sandbox: selected === CUSTOM ? '' : selected, mode: radio('mode'), keySource: key };
+  const body = { sandbox: selected === CUSTOM ? '' : selected, environment: selectedEnv, mode: radio('mode'), keySource: key };
   for (const f of TEXT_FIELDS) body[f] = v(f);
   return Object.assign(body, {
     inferenceOnly: scope === 'inference',
@@ -1561,10 +1729,10 @@ form.addEventListener('input', (e) => {
 
 $('reset-btn').addEventListener('click', () => {
   const all = edits();
-  delete all[selected];
+  delete all[editKey()];
   localStorage.setItem(EDITS_KEY, JSON.stringify(all));
   const probes = probeChoices();
-  delete probes[selected];
+  delete probes[editKey()];
   localStorage.setItem(PROBES_KEY, JSON.stringify(probes));
   fillForm();
 });
@@ -1595,6 +1763,10 @@ form.addEventListener('submit', async (e) => {
 // buildRequest: the build run as the form stands now, or null (with a message) without a URL.
 function buildRequest(install) {
   const url = $('build-url').value.trim();
+  if (!currentEnv().nodeAccess) {
+    $('form-error').textContent = `${currentEnv().label} gives no access to its nodes: a build cannot be installed there`;
+    return null;
+  }
   if (!url) {
     $('form-error').textContent = 'enter the build URL';
     return null;
@@ -2114,7 +2286,7 @@ async function openTerm(node) {
   }
   const run = formBody();
   const resp = await post('/api/terminals', {
-    sandbox: run.sandbox, config: run.config, region: run.region, aigwInstance: run.aigwInstance, cbInstance: run.cbInstance,
+    sandbox: run.sandbox, environment: run.environment, config: run.config, region: run.region, aigwInstance: run.aigwInstance, cbInstance: run.cbInstance,
     node, rows: 30, cols: 120,
   });
   const data = await resp.json();
