@@ -53,6 +53,10 @@ const OPTIONS = {
   models: ['--models', /^[\w.:/@,-]+$/],
   threshold: ['--threshold', /^\d{1,2}$/],
   embeddingDimensions: ['--embedding-dimensions', /^[1-9]\d{0,4}$/],
+  // The clients pattern of the rate limit test; sent only with "Test rate limits" ticked.
+  rateClients: ['--rate-clients', /^([1-9]\d?|1\d\d|200)$/], // no leading zero: the script would read it as octal
+  rateRequests: ['--rate-requests', /^(1|2|mix)$/],
+  rateWindow: ['--rate-window', /^(0|[1-9]\d?|1[01]\d|120)$/],
 };
 const FLAGS = {
   inferenceOnly: '--inference-only',
@@ -62,6 +66,7 @@ const FLAGS = {
   probeCache: '--probe-cache',
   probeGuardrails: '--probe-guardrails',
   probeJailbreak: '--probe-jailbreak',
+  probeModelRefs: '--probe-model-refs',
   probeRateLimit: '--probe-rate-limit',
   probeBatch: '--probe-batch',
 };
@@ -1461,7 +1466,7 @@ async function preparePlayground(body) {
   const type = ['moderations', 'batch'].includes(body.requestType) ? body.requestType : '';
   const prompt = String(body.prompt || '');
   if (!prompt.trim()) throw new Error('type a prompt');
-  let gw; let key; let source; let modelName; let embedding; let kind; let verifyTls = false; let modelId = '';
+  let gw; let key; let source; let modelName; let embedding; let kind; let verifyTls = false; let modelId = ''; let sendAs = ''; let rpm = 0; let limitsOff = false;
   // A batch needs its key for the whole wait plus reading the results and cleaning up.
   const needMs = type === 'batch' ? BATCH_WAIT_MS + BATCH_KEY_MARGIN_MS : 0;
   if (body.custom === true) {
@@ -1488,12 +1493,20 @@ async function preparePlayground(body) {
     modelName = model.modelName;
     modelId = model.id || '';
     kind = model.kind;
+    rpm = Number(model.rateLimit?.requestsPerMinute) || 0;
+    limitsOff = ctx.config.features?.deploymentRateLimit === false;
+    // A client may name the model by its modelName, the deployment's name or its id.
+    if (['name', 'id'].includes(body.modelAs)) {
+      sendAs = String(model[body.modelAs] ?? '').trim();
+      if (!sendAs) throw new Error(`the config gives ${model.modelName} no "${body.modelAs}"`);
+    }
     gw = gatewayUrl(ctx, body);
     ({ key, source } = await playgroundKey(ctx, body, gw, needMs));
   }
 
+  sendAs = sendAs || modelName;
   let path_ = '/v1/embeddings';
-  let payload = { model: modelName, input: prompt };
+  let payload = { model: sendAs, input: prompt };
   // "dimensions" is sent only when the form gives one (embeddings requests).
   const dimensions = String(body.dimensions ?? '').trim();
   if (dimensions && !/^[1-9]\d{0,4}$/.test(dimensions)) throw new Error('Dimensions must be a whole number from 1 to 99999');
@@ -1512,14 +1525,14 @@ async function preparePlayground(body) {
     const messages = [];
     if (String(body.system || '').trim()) messages.push({ role: 'system', content: String(body.system) });
     messages.push({ role: 'user', content: prompt });
-    payload = { model: modelName, messages, max_tokens: maxTokens, temperature };
+    payload = { model: sendAs, messages, max_tokens: maxTokens, temperature };
     if (stream) payload.stream = true;
   }
   const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'X-cb-cache': cacheType };
   if (body.debug === true) headers['X-cb-debug'] = 'true'; // the gateway then adds its X-cb-* debug headers
   // A sandbox moderation names the model's deployment unless the form names another.
   Object.assign(headers, playgroundHeaders(body, type === 'moderations' ? modelId : ''));
-  return { gw, path_, url: `${gw}${path_}`, key, source, modelName, modelId, embedding, kind, type, verifyTls, cacheType, payload, headers, stream };
+  return { gw, path_, url: `${gw}${path_}`, key, source, modelName, modelId, embedding, kind, type, verifyTls, cacheType, payload, headers, stream, rpm, limitsOff };
 }
 
 // moderationSummary: "flagged" or "not flagged" per input, with the categories that fired.
@@ -1830,8 +1843,156 @@ async function playgroundBatch(body) {
 async function playground(body) {
   if (body.requestType === 'batch') return playgroundBatch(body);
   const p = await preparePlayground(body);
+  lastSent.set(sentKey(p), Date.now());
   const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls });
   return playgroundResult(p, res, res.text);
+}
+
+// playgroundRate: the rate limit under traffic that looks like real use, as the script's
+// --rate-clients does it. N clients start evenly spread over a window, each sends 1 or 2 copies
+// of the Playground's request; the send times are then replayed through the gateway's rule
+// (a bucket of limit/6 requests, refilled at limit/60 a second) when the limit is known.
+const RATE_MAX_REQUESTS = 150;
+// lastSent: when the Playground last sent a request to a gateway's model, so a rate limit
+// test can first let the limit's bucket recover from it.
+const lastSent = new Map();
+const sentKey = (p) => `${p.gw} ${p.modelName}`;
+
+async function playgroundRate(body, out) {
+  // Everything the form chose is checked before a key is fetched or made for the request.
+  const clients = Number(body.rateClients);
+  const window_ = Number(body.rateWindow ?? 10);
+  const asked = String(body.rateRequests ?? 'mix');
+  if (!Number.isInteger(clients) || clients < 1 || clients > 200) throw new Error('Clients must be a whole number from 1 to 200');
+  if (!Number.isInteger(window_) || window_ < 0 || window_ > 120) throw new Error('Spread must be a whole number of seconds from 0 to 120');
+  if (!['1', '2', 'mix'].includes(asked)) throw new Error('Requests per client must be 1, 2 or mix');
+  const per = asked === 'mix' ? 0 : Number(asked); // 0: 1 or 2 at random
+  if (['moderations', 'batch'].includes(body.requestType)) throw new Error('the rate limit test sends chat or embeddings requests');
+  const typed = String(body.rateLimit ?? '').trim();
+  if (typed && !/^[1-9]\d{0,5}$/.test(typed)) throw new Error('Limit must be a whole number of requests per minute');
+  // The most the clients can send is checked before the 1-or-2 draw, so the same choice
+  // is always sent or always refused.
+  const most = clients * (per === 1 ? 1 : 2);
+  if (most > RATE_MAX_REQUESTS) throw new Error(`${clients} clients with ${per || '1 or 2'} request(s) each can send ${most} requests; the test sends at most ${RATE_MAX_REQUESTS}`);
+  const p = await preparePlayground({ ...body, stream: false });
+  // As the script does: the cache is left out, so every request reaches the model and the limiter.
+  p.headers['X-cb-cache'] = 'none';
+  // The limit: typed, else the model's own in a sandbox config, unless the config turns
+  // deployment rate limits off (then none is expected). A custom endpoint has no config.
+  const limitsOff = !typed && p.limitsOff === true;
+  const rpm = Number(typed) || (limitsOff ? 0 : p.rpm) || 0;
+  const plan = Array.from({ length: clients }, () => per || 1 + Math.floor(Math.random() * 2));
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // The page went away: stop sending (requests are billable).
+  let stopped = false;
+  out?.on('close', () => { stopped = true; });
+  // Earlier Playground requests took from the same bucket: wait until it is full again.
+  const burst = rpm ? Math.max(1, Math.floor(rpm / 6)) : 0;
+  const refillMs = rpm ? Math.min(60000, (burst * 60000) / rpm) : 0;
+  const waitMs = Math.max(0, (lastSent.get(sentKey(p)) || 0) + refillMs - Date.now());
+  if (waitMs > 0) await sleep(waitMs);
+  const started = Date.now();
+  const rows = [];
+  await Promise.all(plan.map(async (count, i) => {
+    await sleep(clients > 1 ? (i * window_ * 1000) / clients : 0);
+    for (let r = 1; r <= count && !stopped; r += 1) {
+      const sentAt = (Date.now() - started) / 1000;
+      const row = { client: i + 1, request: r, sentAt, status: 0, ms: 0, retryAfter: '', code: '', inTokens: null };
+      try {
+        const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls });
+        let json = null;
+        try { json = JSON.parse(res.text); } catch { /* not JSON */ }
+        Object.assign(row, {
+          status: res.status, ms: res.ms, retryAfter: String(res.headers['retry-after'] ?? ''),
+          code: String(json?.error?.code || json?.error?.type || ''),
+          inTokens: json?.usage ? json.usage.prompt_tokens ?? json.usage.input_tokens ?? null : null,
+        });
+      } catch (err) {
+        row.code = err.message;
+        row.ms = Date.now() - started - sentAt * 1000;
+      }
+      rows.push(row);
+      lastSent.set(sentKey(p), Date.now());
+      if (r < count) await sleep(500); // a second request follows the answer after half a second
+    }
+  }));
+  rows.sort((a, b) => a.sentAt - b.sentAt);
+  return { rate: rateSummary(rows, { clients, window: window_, per, rpm, limitsOff }), rows, waitedMs: Math.round(waitMs), endpoint: p.url, model: p.payload.model, keySource: p.source };
+}
+
+// rateSummary: the totals, the first refusal, the refusals the bucket rule gives for these
+// send times, and the verdict, by the same rules as the script's probe_clients.
+function rateSummary(rows, { clients, window: window_, per, rpm, limitsOff = false }) {
+  const burst = rpm ? Math.max(1, Math.floor(rpm / 6)) : 0;
+  // The rule is replayed three times: as it is, with one token more and with one token less
+  // at the start. The gateway sees each request a little later than it was sent and the bucket
+  // is rarely exactly full, so a result between the two outer replays agrees with the limit.
+  const replays = [{ cap: burst + 1, tokens: burst + 1, want: 0 }, { cap: burst, tokens: burst, want: 0 }, { cap: burst, tokens: burst > 1 ? burst - 1 : burst, want: 0 }];
+  let last = 0;
+  let ok = 0; let limited = 0; let good = 0; let first = null; let retryAfter = ''; let unmetered = 0;
+  const other = {};
+  rows.forEach((row, n) => {
+    if (rpm) {
+      for (const b of replays) {
+        b.tokens = Math.min(b.cap, b.tokens + ((row.sentAt - last) * rpm) / 60);
+        if (b.tokens >= 1) b.tokens -= 1; else b.want += 1;
+      }
+      last = row.sentAt;
+    }
+    if (row.status === 200) {
+      ok += 1;
+      if (!(row.inTokens > 0)) unmetered += 1;
+    } else if (row.status === 429 || row.code === 'deployment_rate_limit_exceeded') {
+      // A refusal; a good one is the gateway's own: HTTP 429, its error code, a numeric Retry-After.
+      limited += 1;
+      if (row.status === 429 && row.code === 'deployment_rate_limit_exceeded' && /^\d+$/.test(row.retryAfter)) { good += 1; retryAfter = row.retryAfter; }
+      if (!first) first = { at: row.sentAt + row.ms / 1000, n: n + 1, client: row.client };
+    } else other[row.status || 'failed'] = (other[row.status || 'failed'] || 0) + 1;
+  });
+  const [lo, expected, hi] = replays.map((b) => b.want);
+  const total = rows.length;
+  const each = per === 1 ? '1 request each' : per === 2 ? '2 requests each' : '1 or 2 requests each';
+  const what = `${clients} clients sent ${total} requests over ${window_}s (${each})`;
+  const rule = rpm ? `the limit of ${rpm} requests/min allows ${burst} at once, then ${(rpm / 60).toFixed(1)} a second` : '';
+  const firstText = first ? `first 429 after ${first.at.toFixed(1)}s: request ${first.n} of ${total}, from client ${first.client}` : '';
+  const others = Object.entries(other).map(([code, n]) => `${n} x ${code === 'failed' ? 'no answer' : `HTTP ${code}`}`).join(', ');
+  const noLimit = limitsOff
+    ? 'features.deploymentRateLimit is false in the config, so the gateway is not expected to enforce the model\'s limit: type a limit to compare with one anyway'
+    : 'no limit is known for this model, so this does not show whether one is enforced: give the limit (requests per minute)';
+  let verdict = 'warn'; let message; let hint = '';
+  if (limited > 0 && good < limited) {
+    message = `${limited} of ${total} requests were refused, but ${limited - good} of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header`;
+    hint = 'a 429 with another error code comes from the model provider or something in front of the gateway, not from the deployment\'s limit; without Retry-After clients cannot tell how long to wait (see the list of requests)';
+  } else if (others) {
+    // A request that failed for another reason was neither answered nor refused by the limit.
+    message = `inconclusive: of ${total} requests ${ok} were answered and ${limited} refused, but others failed (${others})`;
+    hint = 'fix what makes those requests fail first (see the list of requests), then send again';
+  } else if (!rpm) {
+    // Nothing was predicted, so nothing is confirmed: never a pass.
+    message = limited > 0
+      ? `${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s), with no limit to compare this with`
+      : `no request was refused: ${what} and all were answered, with no limit to compare this with`;
+    hint = noLimit;
+  } else if (limited > 0 && hi > 0) {
+    verdict = 'pass';
+    message = `rate limit enforced: ${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s); ${rule}, which gives about ${expected} refusal(s) for this traffic (${lo} to ${hi})`;
+  } else if (limited > 0) {
+    message = `the rate limit refused ${limited} of ${total} requests (${firstText}), although this traffic stays within the limit: ${what}; ${rule}`;
+    hint = 'the bucket was not full when the test started (earlier requests or other clients used it), or the gateway runs on several nodes that split the limit; send again after a minute';
+  } else if (hi === 0) {
+    verdict = 'pass';
+    message = `rate limit not reached, as expected: ${what} and all were answered; ${rule}`;
+  } else if (lo === 0) {
+    verdict = 'pass';
+    message = `rate limit not reached: ${what} and all were answered; this traffic is at the edge of the limit (${rule}, which gives 0 to ${hi} refusal(s) for it), so no refusal agrees with it`;
+  } else {
+    message = `all ${total} requests were answered: ${what}, and ${rule}, which should have refused about ${expected} (at least ${lo})`;
+    hint = 'check that features.deploymentRateLimit is not false on the deployed gateway, that the gateway build has Keystone 2 rate limits, and that the deployed config matches the one shown here';
+  }
+  // Token usage is its own check: it does not change the rate limit verdict.
+  const usageMissing = unmetered > 0
+    ? `${unmetered} of the ${ok} answered request(s) carried no prompt token usage: the gateway meters tokens and spend from it (as in AV-153389)` : '';
+  return { verdict, message, hint, usageMissing, clients, total, window: window_, ok, limited, expected: rpm ? expected : null, band: rpm ? [lo, hi] : null, rpm, burst, others, first };
 }
 
 // playgroundStream: a chat call with "stream": true. The answer goes to the page as it
@@ -1840,6 +2001,7 @@ async function playground(body) {
 async function playgroundStream(body, out) {
   const p = await preparePlayground({ ...body, stream: true });
   if (!p.stream) throw new Error('streaming applies to chat completions');
+  lastSent.set(sentKey(p), Date.now());
   const started = Date.now();
   const u = new URL(p.url);
   const lib = u.protocol === 'http:' ? http : https;
@@ -2064,9 +2226,11 @@ function buildArgs(body) {
   if (!['dry-run', 'check'].includes(body.mode)) throw new Error('mode must be dry-run or check');
   const mode = build && build.install === true ? 'fix' : body.mode;
   const args = ['--config', existingFile(body.config, 'config'), `--${mode}`, '--verbose'];
+  const clients = body.probeRateLimit === true && String(body.rateClients ?? '').trim() !== '';
   for (const [field, [flag, pattern]] of Object.entries(OPTIONS)) {
     const value = String(body[field] ?? '').trim();
     if (!value) continue;
+    if (/^rate/.test(field) && !clients) continue; // the burst pattern takes none of them
     if (!pattern.test(value)) throw new Error(`invalid ${field}: ${value}`);
     args.push(flag, value);
   }
@@ -2466,6 +2630,14 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await fetchKeptFile(await readJson(req)));
     } catch (err) {
       return send(res, err.status || 400, { error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/playground/rate') {
+    try {
+      return send(res, 200, await playgroundRate(await readJson(req), res));
+    } catch (err) {
+      return send(res, 400, { error: err.message });
     }
   }
 

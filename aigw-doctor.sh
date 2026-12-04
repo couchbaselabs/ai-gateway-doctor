@@ -183,6 +183,17 @@
 #                          Uses up the deployment's limit for a few seconds
 #   --burst-max N          largest burst --probe-rate-limit may send (default: 150 requests);
 #                          a deployment that needs more is skipped
+#   --probe-model-refs     also send each model one request under each of its other names in
+#                          the config: "name" (the deployment's name) and "id", next to the
+#                          modelName every probe uses; each must be answered
+#   --rate-clients N       test the rate limit with N clients (1-200) arriving over time, not
+#                          with one burst: the totals, the time of the first 429 and the
+#                          refusals the limit should give are reported. Implies --probe-rate-limit
+#   --rate-requests 1|2|mix
+#                          requests each client sends (default: mix, 1 or 2 at random); a
+#                          second request follows the first answer after half a second
+#   --rate-window SECS     seconds over which the clients start, evenly spread (0-120,
+#                          default: 10; 0 starts them all at once)
 #   --probe-batch          also submit a two-request batch to each model with batch enabled
 #                          (POST /v1/files, POST /v1/batches) and wait for its results
 #   --batch-timeout SECS   how long --probe-batch waits for a batch (default: 300); a batch
@@ -279,8 +290,13 @@ SKIP_INFERENCE=false
 PROBE_CACHE=false
 PROBE_GUARDRAILS=false
 PROBE_JAILBREAK=false
+PROBE_MODEL_REFS=false
 PROBE_RATE_LIMIT=false
 BURST_MAX=150
+RATE_CLIENTS=""
+RATE_EXTRA=""
+RATE_REQUESTS=mix
+RATE_WINDOW=10
 PROBE_BATCH=false
 BATCH_TIMEOUT=300
 NEW_SIZE=""
@@ -342,8 +358,12 @@ while [[ $# -gt 0 ]]; do
 	--probe-cache) PROBE_CACHE=true ;;
 	--probe-guardrails) PROBE_GUARDRAILS=true ;;
 	--probe-jailbreak) PROBE_JAILBREAK=true ;;
+	--probe-model-refs) PROBE_MODEL_REFS=true ;;
 	--probe-rate-limit) PROBE_RATE_LIMIT=true ;;
 	--burst-max) BURST_MAX="$2"; shift ;;
+	--rate-clients) RATE_CLIENTS="$2" PROBE_RATE_LIMIT=true; shift ;;
+	--rate-requests) RATE_REQUESTS="$2" RATE_EXTRA="--rate-requests"; shift ;;
+	--rate-window) RATE_WINDOW="$2" RATE_EXTRA="--rate-window"; shift ;;
 	--probe-batch) PROBE_BATCH=true ;;
 	--batch-timeout) BATCH_TIMEOUT="$2"; shift ;;
 	--size) NEW_SIZE="$2"; shift ;;
@@ -438,6 +458,10 @@ CP_AUTH=false
 ! $INFRA && $SKIP_INFERENCE && die "--inference-only and --skip-inference leave nothing to run"
 ! $INFRA && [[ "$MODE" == fix ]] && die "--inference-only has nothing to fix; use --check"
 [[ "$BURST_MAX" =~ ^[0-9]+$ && "$BURST_MAX" -ge 2 ]] || die "--burst-max must be a number of requests, 2 or more"
+[[ -z "$RATE_CLIENTS" ]] || [[ "$RATE_CLIENTS" =~ ^[1-9][0-9]{0,2}$ && "$RATE_CLIENTS" -le 200 ]] || die "--rate-clients must be a number of clients, 1 to 200"
+[[ -z "$RATE_EXTRA" || -n "$RATE_CLIENTS" ]] || die "$RATE_EXTRA belongs to the clients test: add --rate-clients N (without it the rate limit test sends one burst)"
+[[ "$RATE_REQUESTS" =~ ^(1|2|mix)$ ]] || die "--rate-requests must be 1, 2 or mix"
+[[ "$RATE_WINDOW" =~ ^(0|[1-9][0-9]{0,2})$ && "$RATE_WINDOW" -le 120 ]] || die "--rate-window must be a number of seconds, 0 to 120"
 [[ "$BATCH_TIMEOUT" =~ ^[0-9]+$ && "$BATCH_TIMEOUT" -ge 10 ]] || die "--batch-timeout must be a number of seconds, 10 or more"
 SM_REGION="${SM_REGION:-$REGION}"
 [[ "$MODE" == dry-run ]] && VERBOSE=true
@@ -2897,6 +2921,201 @@ burst_config() {
 	done
 }
 
+# probe_refs MODEL KIND NAME ID (--probe-model-refs): a client may name a model by its
+# modelName, by the deployment's name or by its id. The plain probe used modelName; this sends
+# the same request with "model" set to NAME and to ID, and each must be answered.
+probe_refs() {
+	local model="$1" kind="$2" label value code secs
+	for label in name id; do
+		[[ "$label" == name ]] && value="$3" || value="$4"
+		if [[ "$value" == - || -z "$value" ]]; then
+			info "$model has no \"$label\" in the config; not tested"
+			continue
+		elif [[ "$value" == "$model" ]] || { [[ "$label" == id ]] && [[ "$value" == "$3" ]]; }; then
+			info "$model: its \"$label\" is the same value as one already tested"
+			continue
+		fi
+		if [[ "$kind" == *embedding* ]]; then
+			read -r code _ secs <<<"$(call /v1/embeddings none "$(embed_body "$value" "aigw-doctor model reference probe")")"
+		else
+			read -r code _ secs <<<"$(call /v1/chat/completions none "$(chat_body "$value" "Reply with only the word OK.")")"
+		fi
+		allowed check || continue
+		if [[ "$code" == 200 ]]; then
+			pass "inference: $model answers when asked by its $label, \"model\": \"$value\" (${secs}s)"
+		elif k2_refusal "$model" "request by $label" "$code"; then
+			:
+		else
+			fail "inference: $model does not answer when asked by its $label, \"model\": \"$value\": HTTP $code: $(resp_error)"
+			hint "check that the deployed gateway config has this $label for the model (Config tab), and the gateway log for this request; modelName \"$model\" is answered"
+		fi
+	done
+	return 0
+}
+
+# clock: the time now in seconds with a fraction, for measuring when a request was sent.
+# bash 5 has it built in; bash 3.2 (macOS) asks perl; without either, whole seconds.
+clock() {
+	if [[ -n "${EPOCHREALTIME:-}" ]]; then
+		printf '%s\n' "${EPOCHREALTIME/,/.}"
+	else
+		perl -MTime::HiRes=time -e 'printf "%.3f\n", time' 2>/dev/null || date +%s
+	fi
+}
+
+# probe_clients MODEL KIND RPM (--rate-clients): the rate limit under traffic that looks like
+# real use. RATE_CLIENTS clients start evenly spread over RATE_WINDOW seconds, each on its own
+# connection, and send 1 or 2 requests (RATE_REQUESTS). The send times are then replayed
+# through the gateway's rule (a bucket of RPM/6 requests, refilled at RPM/60 a second) to
+# say how many refusals the limit should have given, and that is compared with what it gave.
+probe_clients() {
+	local model="$1" kind="$2" rpm="$3" clients="$RATE_CLIENTS" window="$RATE_WINDOW" burst total=0 i k r path body dir
+	local plan=() pids=() offset f code secs sent ra ec stats ok limited good expected first_at first_n first_client other
+	local bp bc bt unmetered=0 btokens=0 refill each settle start lo hi band
+	burst=$((rpm / 6))
+	((burst < 1)) && burst=1
+	refill=$(awk -v r="$rpm" 'BEGIN {printf "%.1f", r / 60}')
+	case "$RATE_REQUESTS" in mix) each="1 or 2 requests each" ;; 1) each="1 request each" ;; *) each="2 requests each" ;; esac
+	# The most the clients can send is checked before the 1-or-2 draw, so the same choice
+	# always runs or is always skipped.
+	total=$clients
+	[[ "$RATE_REQUESTS" == 1 ]] || total=$((clients * 2))
+	if ((total > BURST_MAX)); then
+		skip "inference: $model rate-limit clients not started: $clients clients with $each can send $total requests, over --burst-max $BURST_MAX"
+		return 0
+	fi
+	total=0
+	for i in $(seq 1 "$clients"); do
+		case "$RATE_REQUESTS" in 1) k=1 ;; 2) k=2 ;; *) k=$((RANDOM % 2 + 1)) ;; esac
+		plan[i]=$k
+		total=$((total + k))
+	done
+	if [[ "$kind" == *embedding* ]]; then
+		path=/v1/embeddings
+		body=$(embed_body "$model" "aigw-doctor rate limit probe")
+	else
+		path=/v1/chat/completions
+		body=$(jq -nc --arg m "$model" '{model: $m, max_tokens: 1, temperature: 0, messages: [{role: "user", content: "Reply with only the word OK."}]}')
+	fi
+	printf '   %s[check] $ curl -sk -X POST %s -H %s -d %s   (%s clients starting over %ss, %s: %s requests)%s\n' \
+		"$DIM" "$AIGW_URL$path" "'Authorization: Bearer <redacted>'" "$(shellquote "$body")" "$clients" "$window" "$each" "$total" "$RST" | show check
+	allowed check || return 0
+	# Inside the private response directory, so an interrupted run leaves nothing behind.
+	dir="$RESP_DIR/clients"
+	rm -rf "$dir"
+	mkdir "$dir" || return 0
+	printf '%s' "$body" >"$dir/request.json"
+	info "$clients clients, $each, starting over ${window}s: $total requests (limit $rpm requests/min: $burst at once, then $refill a second)"
+	# The probes before this one took requests from the same bucket. Wait until it is full
+	# again (at most a minute), so the test starts from the state the replay assumes.
+	settle=$(awk -v b="$burst" -v r="$rpm" 'BEGIN {s = b * 60 / r; s = (s == int(s) ? s : int(s) + 1); print (s > 60 ? 60 : s)}')
+	info "waiting ${settle}s for the limit to recover from this run's earlier requests"
+	sleep "$settle"
+	start=$(clock)
+	for i in $(seq 1 "$clients"); do
+		offset=$(awk -v i="$((i - 1))" -v c="$clients" -v w="$window" 'BEGIN {printf "%.3f", (c > 1 ? i * w / c : 0)}')
+		(
+			sleep "$offset"
+			for r in $(seq 1 "${plan[i]}"); do
+				# "<client> <request> <time when sent, measured> <http code> <seconds it took>"
+				sent=$(clock)
+				read -r code secs <<<"$(curl -sk --max-time 120 -K <(bearer_config "$API_KEY") \
+					-H 'Content-Type: application/json' -H 'X-cb-cache: none' -D "$dir/$i.$r.hdr" -o "$dir/$i.$r.body" \
+					-w '%{http_code} %{time_total}' -X POST --data "@$dir/request.json" "$AIGW_URL$path")"
+				printf '%s %s %s %s %s\n' "$i" "$r" "$sent" "${code:-000}" "${secs:-0}" >"$dir/$i.$r.res"
+				# A second request follows the answer after half a second, as a person or a retry would.
+				((r < plan[i])) && sleep 0.5
+			done
+		) &
+		pids+=($!)
+	done
+	for i in "${pids[@]}"; do wait "$i" 2>/dev/null; done
+
+	# One line per request, in the order sent: "<sent> <code> <secs> <client> <request> <retry-after> <error code>".
+	for f in "$dir"/*.res; do
+		[[ -f "$f" ]] || continue
+		read -r i r sent code secs <"$f"
+		sent=$(awk -v s="$sent" -v t="$start" 'BEGIN {d = s - t; printf "%.3f", (d < 0 ? 0 : d)}') # seconds from the start
+		ra=$(awk '{sub(/\r$/, "")} /^HTTP\// {v = ""} tolower($1) == "retry-after:" {v = $2} END {print v}' "${f%.res}.hdr" 2>/dev/null)
+		ec=$(jq -r '.error.code // .error.type // empty' "${f%.res}.body" 2>/dev/null | head -n1)
+		printf '%s %s %s %s %s %s %s\n' "$sent" "$code" "$secs" "$i" "$r" "${ra:--}" "${ec:--}"
+		# Each answered request is metered like any other: note its usage for step 7b.
+		if [[ "$code" == 200 ]]; then
+			read -r bp bc bt <<<"$(resp_usage "${f%.res}.body")"
+			printf '%s\t%s\t-\t%s\t%s\t%s\n' "$model" "$path" "$bp" "$bc" "$bt" >>"$USAGE_LOG"
+		fi
+	done | sort -n >"$dir/all"
+	# The loop above ran in a pipeline, so the answers without usage are counted here.
+	for f in "$dir"/*.body; do
+		[[ -f "$f" && -f "${f%.body}.res" ]] || continue
+		read -r _ _ _ code _ <"${f%.body}.res"
+		[[ "$code" == 200 ]] || continue
+		read -r bp _ _ <<<"$(resp_usage "$f")"
+		if [[ "$bp" == - || "$bp" -le 0 ]]; then unmetered=$((unmetered + 1)); else btokens=$((btokens + bp)); fi
+	done
+	awk '{printf "%6.2fs  client %s request %s: HTTP %s in %.2fs%s%s\n", $1, $4, $5, $2, $3,
+		($7 != "-" ? " " $7 : ""), ($6 != "-" ? " (Retry-After " $6 "s)" : "")}' "$dir/all" | vindent
+	# Totals, the first refusal, and the refusals the bucket rule gives for these send times.
+	# The rule is replayed three times: as it is, with one token more and with one token less at
+	# the start. The gateway sees each request a little later than it was sent and the bucket is
+	# rarely exactly full, so a result between the two outer replays agrees with the limit.
+	stats=$(awk -v b="$burst" -v rpm="$rpm" '
+		BEGIN {cap[0] = b + 1; tok[0] = b + 1; cap[1] = b; tok[1] = b; cap[2] = b; tok[2] = (b > 1 ? b - 1 : b); last = 0}
+		{
+			n++
+			for (k = 0; k < 3; k++) {
+				tok[k] += ($1 - last) * rpm / 60; if (tok[k] > cap[k]) tok[k] = cap[k]
+				if (tok[k] >= 1) tok[k] -= 1; else want[k]++
+			}
+			last = $1
+			if ($2 == 200) ok++
+			else if ($2 == 429 || $7 == "deployment_rate_limit_exceeded") {
+				# A refusal; a good one comes from the gateway itself: HTTP 429, its error code, a numeric Retry-After.
+				limited++
+				if ($2 == 429 && $7 == "deployment_rate_limit_exceeded" && $6 ~ /^[0-9]+$/) {good++; ra = $6}
+				if (first == "") {first = sprintf("%.1f", $1 + $3); firstn = n; firstc = $4}
+			} else other[$2]++
+		}
+		END {
+			o = ""; for (c in other) o = o (o == "" ? "" : ",") other[c] "xHTTP" c
+			print ok + 0, limited + 0, good + 0, want[1] + 0, want[0] + 0, want[2] + 0, (first == "" ? "-" : first), firstn + 0, firstc + 0, (ra == "" ? "-" : ra), (o == "" ? "-" : o)
+		}' "$dir/all")
+	read -r ok limited good expected lo hi first_at first_n first_client ra other <<<"$stats"
+	[[ "$other" == - ]] && other=""
+	rm -rf "$dir"
+	info "$total requests: $ok answered ($btokens prompt tokens reported), $limited refused (HTTP 429)${other:+, other: $other}; the limit's rule gives $expected refusal(s) for these send times ($lo to $hi with one token more or less at the start)"
+	if ((unmetered > 0)); then
+		fail "token usage: $model: $unmetered of the $ok answered request(s) of the clients test carried no prompt token usage (a separate check from the rate limit result below)"
+		hint "the gateway counts tokens, spend and the usage shown in Capella from this, so those requests are served but metered as 0 (as in AV-153389)"
+	fi
+	local what="$clients clients sent $total requests over ${window}s ($each)" rule="the limit of $rpm requests/min allows $burst at once, then $refill a second"
+	if ((limited > 0 && good < limited)); then
+		warn "inference: $model: $limited of $total requests were refused, but $((limited - good)) of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header"
+		hint "a 429 with another error code comes from the model provider or something in front of the gateway, not from the deployment's limit; without Retry-After clients cannot tell how long to wait (--verbose lists every request)"
+	elif [[ -n "$other" ]]; then
+		# A request that failed for another reason was neither answered nor refused by the limit,
+		# so the comparison with the rule does not hold.
+		warn "inference: $model rate-limit clients test was inconclusive: of $total requests $ok were answered and $limited refused, but others failed ($other)"
+		hint "fix what makes those requests fail first (--verbose lists every request; see the gateway log), then run the test again"
+	elif ((limited > 0 && hi > 0)); then
+		pass "inference: $model rate limit enforced: $what, $ok answered and $limited got 429 deployment_rate_limit_exceeded (first 429 after ${first_at}s: request $first_n of $total, from client $first_client; Retry-After ${ra}s); $rule, which gives about $expected refusal(s) for this traffic ($lo to $hi)"
+	elif ((limited > 0)); then
+		warn "inference: $model rate limit refused $limited of $total requests (first 429 after ${first_at}s: request $first_n, from client $first_client), although this traffic stays within the limit: $what; $rule"
+		hint "the bucket was not full when the test started (earlier probes or other clients used it), or the gateway runs on several nodes that split the limit; re-run after a minute, with only this test ticked"
+	elif ((ok == total && hi == 0)); then
+		pass "inference: $model rate limit not reached, as expected: $what and all were answered; $rule"
+	elif ((ok == total && lo == 0)); then
+		pass "inference: $model rate limit not reached: $what and all were answered; this traffic is at the edge of the limit ($rule, which gives 0 to $hi refusal(s) for it), so no refusal agrees with it"
+	elif ((ok == total)); then
+		warn "inference: $model answered all $total requests: $what, and $rule, which should have refused about $expected (at least $lo)"
+		hint "check that features.deploymentRateLimit is not false on the deployed gateway, that the gateway build has Keystone 2 rate limits, and that the deployed config matches this file"
+		hint "the gateway log reports a limit it ignored as 'Invalid rate limit config' (step 3)"
+	else
+		warn "inference: $model rate-limit clients test was inconclusive: $ok of $total answered, none refused with HTTP 429${other:+ ($other)}"
+		hint "another control answered first (see the model's other results), or the requests failed before reaching the limiter; --verbose lists every request"
+	fi
+}
+
 # probe_burst MODEL KIND RPM: send more requests at once than the deployment's rate limit
 # allows and expect some to be refused with 429 deployment_rate_limit_exceeded and a
 # Retry-After header. The gateway's bucket holds a burst of RPM/6 requests (at least 1) and
@@ -3508,7 +3727,7 @@ probe_embedding() {
 
 step_inference() {
 	step "7. Inference: model probes"
-	local models model kind std sem threshold dims rpm jb guard ref batch safety rc limits_on
+	local models model kind std sem threshold dims rpm jb guard ref batch safety mname rc limits_on
 	# Without a control plane login, try the instance directly (often blocked by its security group).
 	[[ -z "$AIGW_URL" ]] && ! $CP_AUTH && [[ -n "$AIGW_PUBLIC" ]] && AIGW_URL="https://$AIGW_PUBLIC:8081"
 	allowed check || AIGW_URL="${AIGW_URL:-https://<ai-gateway public dns>:8081}"
@@ -3535,7 +3754,8 @@ step_inference() {
 				then "G" else "-" end),
 			(($m.id // "") | if . == "" then "-" else . end),
 			(if $m.batchConfig.isEnabled? == true then "B" else "-" end),
-			(if $m.guardrailConfig.isEnabled? == true then "S" else "-" end)] | @tsv' "$CONFIG")
+			(if $m.guardrailConfig.isEnabled? == true then "S" else "-" end),
+			(($m.name // "") | tostring | if . == "" then "-" else . end)] | @tsv' "$CONFIG")
 	limits_on=$(jq -r 'if .features.deploymentRateLimit == false then "false" else "true" end' "$CONFIG")
 
 	if $SKIP_INFERENCE; then
@@ -3571,7 +3791,7 @@ step_inference() {
 	else
 		info "gateway $AIGW_URL; each model gets one probe (the cache, guardrail and jailbreak tests are opt-in: --probe-cache, --probe-guardrails, --probe-jailbreak)"
 	fi
-	while IFS=$'\t' read -r model kind std sem threshold dims rpm jb guard ref batch safety; do
+	while IFS=$'\t' read -r model kind std sem threshold dims rpm jb guard ref batch safety mname; do
 		[[ -n "$model" ]] || continue
 		rc=0
 		MODEL_OK=false
@@ -3587,15 +3807,22 @@ step_inference() {
 		# The optional probes need a model that answers (in a dry run they are only shown).
 		if $MODEL_OK || ! allowed check; then
 			case "$kind" in *sparse*) continue ;; *embedding* | *text-generation*) ;; *) continue ;; esac
+			if $PROBE_MODEL_REFS; then
+				probe_refs "$model" "$kind" "${mname:--}" "${ref:--}"
+			fi
 			if $PROBE_BATCH && [[ "$batch" == B ]]; then
 				probe_batch "$model" "$kind" "$ref"
 			fi
 			# Last, because the burst uses up the deployment's limit for a few seconds.
 			if $PROBE_RATE_LIMIT && [[ -n "$K2_RPM" ]] && ((K2_RPM >= 1 && K2_RPM <= 100000)); then
 				if [[ "$limits_on" == true ]]; then
-					probe_burst "$model" "$kind" "$K2_RPM"
+					if [[ -n "$RATE_CLIENTS" ]]; then
+						probe_clients "$model" "$kind" "$K2_RPM"
+					else
+						probe_burst "$model" "$kind" "$K2_RPM"
+					fi
 				else
-					skip "inference: $model rate-limit burst not sent: features.deploymentRateLimit is false in the config"
+					skip "inference: $model rate-limit test not run: features.deploymentRateLimit is false in the config"
 				fi
 			fi
 		fi

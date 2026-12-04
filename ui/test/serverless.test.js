@@ -25,6 +25,9 @@ let cp;
 let cpUrl;
 let gw;
 let gwUrl;
+let bucket = { tokens: 10, at: 0, got: 0 }; // the token bucket of bucket-model
+let flaky = 0; // clients-test requests the mock gateway got for flaky-model
+let lbGot = 0; // requests the mock gateway got for lb-model
 let limited = 0; // requests the mock gateway got for limited-model (the plain probe is the first)
 let prompts = []; // what the mock gateway was asked, with the cache type of each request
 
@@ -59,12 +62,34 @@ before(async () => {
       if (req.url === '/v1/info') return send(200, { version: '1.0.0' });
       if (req.url !== '/v1/chat/completions') return send(404, {});
       const asked = JSON.parse(raw);
+      // "bucket-model" is limited as the gateway does it: 60 a minute, so 10 at once and 1 a second.
+      if (asked.model === 'bucket-model') {
+        const now = Date.now() / 1000;
+        bucket.tokens = Math.min(10, bucket.tokens + (now - bucket.at));
+        bucket.at = now;
+        bucket.got += 1;
+        if (bucket.tokens < 1) return send(429, { error: { code: 'deployment_rate_limit_exceeded', message: 'slow down' } }, { 'Retry-After': '1' });
+        bucket.tokens -= 1;
+        return send(200, { choices: [{ message: { content: 'OK' } }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } });
+      }
       // "limited-model" has a bucket of 10: the 11th request on is refused, as the gateway does.
       if (asked.model === 'limited-model') {
         limited += 1;
         if (limited > 11) return send(429, { error: { code: 'deployment_rate_limit_exceeded', message: 'slow down' } }, { 'Retry-After': '1' });
         return send(200, { choices: [{ message: { content: 'OK' } }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } });
       }
+      // "lb-model": something in front of the gateway refuses with a bare 429 after the first request.
+      if (asked.model === 'lb-model') {
+        lbGot += 1;
+        if (lbGot > 1) return send(429, { message: 'Too Many Requests' });
+        return send(200, { choices: [{ message: { content: 'OK' } }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } });
+      }
+      // "flaky-model": every second request of the clients test (max_tokens 1) fails with a 500.
+      if (asked.model === 'flaky-model' && asked.max_tokens === 1) {
+        flaky += 1;
+        if (flaky % 2 === 0) return send(500, { error: { code: 'internal_error', message: 'boom' } });
+      }
+      if (asked.model === 'missing-id') return send(404, { error: { code: 'model_not_found', message: 'no such model' } });
       const prompt = asked.messages[0].content;
       const type = req.headers['x-cb-cache'] || 'none';
       prompts.push({ prompt, type });
@@ -178,4 +203,126 @@ test('--probe-rate-limit reports the total sent, how many were refused and when'
   // 60 a minute: 10 at once, plus 2 seconds of refill, plus 5 = 17 requests.
   assert.match(out, /PASS inference: limited-model rate limit enforced: 17 requests sent at once, 10 answered and 7 got 429 deployment_rate_limit_exceeded \(first 429 after \d+\.\d\ds, answers took \d+\.\d\d-\d+\.\d\ds\); the limit of 60 requests\/min allows 10 at once, then 1\.0 a second \(Retry-After 1s\)/, out);
   assert.match(out, /refused from request 11 on/);
+});
+
+// The clients pattern (--rate-clients) against a mock gateway with a real token bucket.
+function clientsRun(...args) {
+  const config = path.join(dir, 'bucket.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'eeee', modelName: 'bucket-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 60 } }] },
+  }));
+  bucket = { tokens: 10, at: Date.now() / 1000, got: 0 };
+  return doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--verbose', ...args]);
+}
+
+test('--rate-clients within the limit: every request is answered and that is a PASS', async () => {
+  const out = await clientsRun('--rate-clients', '4', '--rate-requests', '1', '--rate-window', '2');
+  assert.match(out, /PASS inference: bucket-model rate limit not reached, as expected: 4 clients sent 4 requests over 2s \(1 request each\) and all were answered; the limit of 60 requests\/min allows 10 at once, then 1\.0 a second/, out);
+  assert.equal(bucket.got, 5); // the plain probe, then one request per client
+  assert.match(out, /client 4 request 1: HTTP 200/);
+});
+
+test('--rate-clients over the limit: the totals, the first 429 and the expected refusals are reported', async () => {
+  const out = await clientsRun('--rate-clients', '15', '--rate-requests', '2', '--rate-window', '0');
+  const m = out.match(/PASS inference: bucket-model rate limit enforced: 15 clients sent 30 requests over 0s \(2 requests each\), (\d+) answered and (\d+) got 429 deployment_rate_limit_exceeded \(first 429 after \d+\.\ds: request (\d+) of 30, from client \d+; Retry-After 1s\); the limit of 60 requests\/min allows 10 at once, then 1\.0 a second, which gives about (\d+) refusal/);
+  assert.ok(m, out);
+  assert.equal(Number(m[1]) + Number(m[2]), 30);
+  // The bucket holds 10 and refills 1 a second: about 19 of 30 are refused; wide bounds for a slow machine.
+  assert.ok(Number(m[2]) >= 10 && Number(m[2]) <= 20, `refused ${m[2]}`);
+  assert.ok(Number(m[4]) >= 10 && Number(m[4]) <= 20, `expected ${m[4]}`);
+  assert.equal(bucket.got, 31);
+});
+
+test('--rate-requests mix gives each client 1 or 2 requests, and --burst-max caps the total', async () => {
+  const out = await clientsRun('--rate-clients', '6', '--rate-window', '1');
+  const m = out.match(/6 clients, 1 or 2 requests each, starting over 1s: (\d+) requests/);
+  assert.ok(m, out);
+  assert.ok(Number(m[1]) >= 6 && Number(m[1]) <= 12);
+  assert.equal(bucket.got, Number(m[1]) + 1);
+  const capped = await clientsRun('--rate-clients', '20', '--rate-requests', '2', '--burst-max', '10');
+  assert.match(capped, /SKIP inference: bucket-model rate-limit clients not started: 20 clients with 2 requests each can send 40 requests, over --burst-max 10/, capped);
+  assert.equal(bucket.got, 1);
+  // With 1 or 2 each, the most the clients can send decides, so the same choice never runs one time and not the next.
+  const mixed = await clientsRun('--rate-clients', '6', '--burst-max', '11');
+  assert.match(mixed, /SKIP inference: bucket-model rate-limit clients not started: 6 clients with 1 or 2 requests each can send 12 requests, over --burst-max 11/, mixed);
+});
+
+test('the rate options are checked', async () => {
+  for (const args of [['--rate-clients', '0'], ['--rate-clients', '201'], ['--rate-clients', '010'], ['--rate-clients', '5', '--rate-requests', '3'],
+    ['--rate-clients', '5', '--rate-window', '121'], ['--rate-clients', '5', '--rate-window', '08']]) {
+    const out = await clientsRun(...args);
+    assert.match(out, /--rate-(clients|requests|window) must be/, `${args.join(' ')}: ${out}`);
+    assert.equal(bucket.got, 0);
+  }
+});
+
+test('--probe-model-refs sends each model by its name and its id, and reports the one not answered', async () => {
+  const config = path.join(dir, 'refs.config.json');
+  fs.writeFileSync(config, JSON.stringify({ modelConfig: { models: [
+    { id: 'good-id', name: 'my deployment', modelName: 'model-a', kind: 'text-generation' },
+    { id: 'missing-id', name: 'model-b', modelName: 'model-b', kind: 'text-generation' },
+  ] } }));
+  prompts = [];
+  const plain = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl]);
+  assert.equal(prompts.length, 2, plain); // one request per model without the option
+  prompts = [];
+  const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--probe-model-refs', '--verbose']);
+  assert.match(out, /PASS inference: model-a answers when asked by its name, "model": "my deployment"/, out);
+  assert.match(out, /PASS inference: model-a answers when asked by its id, "model": "good-id"/);
+  assert.match(out, /model-b: its "name" is the same value as one already tested/);
+  assert.match(out, /FAIL inference: model-b does not answer when asked by its id, "model": "missing-id": HTTP 404: no such model/);
+  assert.equal(prompts.length, 4); // model-a: modelName, name, id; model-b: modelName (its id got a 404 before the prompt is noted)
+});
+
+test('clients that exactly fill the limit after the earlier probes are all answered (the test waits for the limit to recover)', async () => {
+  // 60 a minute allows 10 at once. The plain probe and the name and id requests take 3 first.
+  const config = path.join(dir, 'bucket-refs.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'bucket-model', name: 'bucket-model', modelName: 'bucket-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 60 } }] },
+  }));
+  bucket = { tokens: 7, at: Date.now() / 1000, got: 0 }; // as if three requests had just been answered
+  const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--verbose', '--rate-clients', '10', '--rate-requests', '1', '--rate-window', '0']);
+  assert.match(out, /waiting 10s for the limit to recover/);
+  assert.match(out, /PASS inference: bucket-model rate limit not reached: 10 clients sent 10 requests over 0s \(1 request each\) and all were answered/, out);
+  assert.doesNotMatch(out, /WARN/);
+});
+
+test('a 429 without the gateway error code counts as refused, and is reported as not the deployment limit', async () => {
+  const config = path.join(dir, 'lb.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'ffff', modelName: 'lb-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 6 } }] },
+  }));
+  lbGot = 0;
+  const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--rate-clients', '3', '--rate-requests', '1', '--rate-window', '0']);
+  assert.match(out, /WARN inference: lb-model: 3 of 3 requests were refused, but 3 of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header/, out);
+});
+
+test('traffic at the edge of the limit is not a false alarm, and failed requests make the result inconclusive', async () => {
+  // The config says 54 a minute (9 at once); the gateway allows 10 at once. 10 clients at once:
+  // the rule gives 1 refusal, or 0 with one token more, so "all answered" agrees with it.
+  const config = path.join(dir, 'edge.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'gggg', modelName: 'bucket-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 54 } }] },
+  }));
+  bucket = { tokens: 10, at: Date.now() / 1000, got: 0 };
+  const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--rate-clients', '10', '--rate-requests', '1', '--rate-window', '0']);
+  assert.match(out, /PASS inference: bucket-model rate limit not reached: 10 clients sent 10 requests over 0s \(1 request each\) and all were answered; this traffic is at the edge of the limit \(the limit of 54 requests\/min allows 9 at once, then 0\.9 a second, which gives 0 to \d refusal\(s\) for it\)/, out);
+  assert.doesNotMatch(out, /WARN/);
+
+  const flakyConfig = path.join(dir, 'flaky.config.json');
+  fs.writeFileSync(flakyConfig, JSON.stringify({
+    modelConfig: { models: [{ id: 'hhhh', modelName: 'flaky-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 600 } }] },
+  }));
+  flaky = 0;
+  const bad = await doctor(['--check', '--inference-only', '-c', flakyConfig, '--aigw-url', gwUrl, '--rate-clients', '4', '--rate-requests', '1', '--rate-window', '0']);
+  assert.match(bad, /WARN inference: flaky-model rate-limit clients test was inconclusive: of 4 requests 2 were answered and 0 refused, but others failed \(2xHTTP500\)/, bad);
+  assert.doesNotMatch(bad, /PASS inference: flaky-model rate limit/);
+});
+
+test('--rate-requests and --rate-window need --rate-clients', async () => {
+  for (const args of [['--probe-rate-limit', '--rate-window', '0'], ['--probe-rate-limit', '--rate-requests', '2']]) {
+    const out = await clientsRun(...args);
+    assert.match(out, /--rate-(window|requests) belongs to the clients test: add --rate-clients N/, out);
+    assert.equal(bucket.got, 0);
+  }
 });
