@@ -438,6 +438,41 @@
                 shows it only once: without saving, it lives in this page only. The password and JWT are never saved.
                 When the organization has a model in that region, its gateway endpoint fills an empty Gateway URL.</p>
             </details>
+            <details id="cp-deploy">
+              <summary>Deploy a model (Capella control plane; Sandbox and Dev only)</summary>
+              <p class="hint">Deploys one serverless model. It signs in with the control plane URL and the login or JWT of
+                "Create an API key" above. A deployment is a real, billed resource in Capella; to pause or delete it, use the
+                Capella console.</p>
+              <div class="custom-actions">
+                <button type="button" class="small-btn" id="cp-deploy-load"
+                  title="GET the serverless catalog, the regions and the deployed models">Load catalog</button>
+                <span id="cp-deploy-load-msg" class="muted small"></span>
+              </div>
+              <div class="custom-row">
+                <label>Model
+                  <select name="deployModel" disabled><option value="">load the catalog first</option></select>
+                </label>
+                <label>Region
+                  <select name="deployRegion" disabled><option value="">pick a model first</option></select>
+                </label>
+              </div>
+              <div class="custom-row">
+                <label>Name
+                  <input name="deployName" maxlength="64" placeholder="my-new-model">
+                </label>
+                <label>Rate limit (requests per minute, 1 to 6000; empty: no limit)
+                  <input name="deployRpm" type="number" min="1" max="6000" step="1">
+                </label>
+              </div>
+              <div class="custom-actions">
+                <button type="button" class="small-btn" id="cp-deploy-show" disabled
+                  title="Builds and checks the request. Nothing is sent to create a model.">Show request</button>
+                <button type="button" class="small-btn" id="cp-deploy-send" disabled
+                  title="POST /v2/organizations/<org id>/languagemodels, after you confirm the request shown">Deploy</button>
+                <span id="cp-deploy-msg" class="muted small"></span>
+              </div>
+              <pre id="cp-deploy-request" class="deploy-request" hidden></pre>
+            </details>
             <div class="custom-actions">
               <label class="check-inline"><input type="checkbox" name="verifyTls" checked> Verify TLS certificate</label>
               <button type="button" class="small-btn" id="custom-connect" title="GET /v1/info and /v1/models with this key">Connect</button>

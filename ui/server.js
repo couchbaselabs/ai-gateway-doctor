@@ -1414,6 +1414,111 @@ async function cpDeleteKey(body) {
   return { keyId, deleted: true, gone: res.status === 404, forgotten };
 }
 
+// ---------- deploying a serverless model through the Capella control plane ----------
+
+// Deploying creates a billable resource, so only these environments allow it. Stage and
+// Production are refused here, whatever the page shows.
+const DEPLOY_ENVS = ['sandbox', 'dev'];
+const RPM_MIN = 1;
+const RPM_MAX = 6000; // the control plane's own range for limits.requestsPerMinute
+
+// needDeployAccess: refuse a deployment when any environment the request touches (the tab
+// the page names, and the one whose control plane host the URL names) is not Sandbox or Dev.
+function needDeployAccess(body) {
+  const e = requestEnvironments({ environment: body.environment, cpUrl: body.cpUrl }).find((x) => !DEPLOY_ENVS.includes(x.id));
+  if (e) throw new Error(`models are deployed from here on Sandbox and Dev only, not on ${e.label}: use the Capella console there`);
+}
+
+// cpPages: every page of a control plane listing, as plain records.
+async function cpPages(cp, pathAndQuery, what) {
+  const rows = [];
+  for (let page = 1; page <= 20; page += 1) {
+    const res = await request('GET', `${cp.base}/v2/organizations/${cp.orgId}/${pathAndQuery}${pathAndQuery.includes('?') ? '&' : '?'}page=${page}&perPage=100`,
+      { headers: cp.headers, timeout: 40000, verifyTls: cp.verifyTls });
+    let json = null;
+    try {
+      json = JSON.parse(res.text);
+    } catch { /* reported below */ }
+    if (res.status >= 300 || !json || !Array.isArray(json.data)) throw new Error(`${what}: HTTP ${res.status}: ${cpError(res)}`);
+    rows.push(...json.data.map((r) => (r && r.data) || r));
+    if (page >= Number(json.cursor?.pages?.last || 1)) break;
+  }
+  return rows;
+}
+
+// cpDeployOptions: what the deploy form offers, read from the control plane (GET only): the
+// serverless catalog, the regions, and the organization's serverless models that exist.
+async function cpDeployOptions(body, session = null) {
+  needDeployAccess(body);
+  const cp = session || await cpTarget(body);
+  const [catalog, regions, deployed] = await Promise.all([
+    cpPages(cp, 'languagemodels/deployment-options?servingMode=serverless', 'reading the model catalog'),
+    cpPages(cp, 'languagemodels/deployment-options/regions?provider=aws&servingMode=serverless', 'reading the regions'),
+    cpPages(cp, 'languagemodels?servingMode=serverless', 'reading the deployed models'),
+  ]);
+  const text = (v) => (typeof v === 'string' ? v : '');
+  // The catalog names every region a model exists in; the regions listing names those this
+  // organization can deploy in. A model is offered where both agree.
+  const open = new Set(regions.map((r) => text(r.regionName)));
+  return {
+    orgId: cp.orgId,
+    models: catalog.filter((m) => OPTIONS.orgId[1].test(text(m.id)) && text(m.modelName)).map((m) => ({
+      id: m.id, modelName: m.modelName, modelType: text(m.modelType), modelProvider: text(m.modelProvider),
+      regions: Array.isArray(m.regions) ? m.regions.filter((r) => OPTIONS.region[1].test(text(r)) && open.has(r)) : [],
+    })).sort((a, b) => a.modelName.localeCompare(b.modelName)),
+    regions: regions.filter((r) => OPTIONS.region[1].test(text(r.regionName))).map((r) => ({ name: r.regionName, label: text(r.displayName) })),
+    deployed: deployed.map((m) => ({
+      id: text(m.id), name: text(m.name), modelCatalogId: text(m.modelConfig?.modelCatalogId), modelName: text(m.modelConfig?.modelName),
+      region: text(m.modelConfig?.cloudConfig?.region?.name), status: text(m.modelConfig?.status),
+      requestsPerMinute: m.modelConfig?.parameters?.limits?.requestsPerMinute ?? null,
+    })),
+  };
+}
+
+// cpDeploy: one serverless model: POST /v2/organizations/<org>/languagemodels. The request
+// is checked against the catalog and the models that exist, and returned; it is sent only
+// with send: true. Nothing here deletes or pauses a model.
+async function cpDeploy(body) {
+  needDeployAccess(body);
+  const modelCatalogId = String(body.modelCatalogId || '').trim();
+  if (!/^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/.test(modelCatalogId)) throw new Error('pick a model from the catalog');
+  const region = String(body.region || '').trim();
+  if (!OPTIONS.region[1].test(region)) throw new Error('pick the region to deploy in, e.g. us-east-1');
+  const name = String(body.name || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(name)) throw new Error('enter a name: 1 to 64 letters, digits, spaces, . _ -, starting with a letter or digit');
+  const rawRpm = body.requestsPerMinute;
+  const noLimit = rawRpm === undefined || rawRpm === null || String(rawRpm).trim() === '';
+  const rpm = Number(rawRpm);
+  if (!noLimit && (!Number.isInteger(rpm) || rpm < RPM_MIN || rpm > RPM_MAX)) {
+    throw new Error(`the rate limit must be a whole number of requests per minute from ${RPM_MIN} to ${RPM_MAX} (empty: no limit)`);
+  }
+  const cp = await cpTarget(body);
+  const options = await cpDeployOptions(body, cp);
+  const model = options.models.find((m) => m.id === modelCatalogId);
+  if (!model) throw new Error('that model is not in the serverless catalog of this organization');
+  if (!model.regions.includes(region)) throw new Error(`${model.modelName} is not offered in ${region} (it is in ${model.regions.join(', ') || 'no region'})`);
+  const twin = options.deployed.find((m) => m.modelCatalogId === modelCatalogId && m.region === region);
+  if (twin) throw new Error(`${model.modelName} is already deployed in ${region} as "${twin.name}": a model can be deployed once per region`);
+  if (options.deployed.some((m) => m.name === name)) throw new Error(`the name "${name}" is already used by a model of this organization`);
+
+  const payload = { servingMode: 'serverless', name, modelCatalogId, config: { provider: 'hostedAWS', region } };
+  if (!noLimit) payload.parameters = { limits: { requestsPerMinute: rpm } };
+  const url = `${cp.base}/v2/organizations/${cp.orgId}/languagemodels`;
+  const out = {
+    sent: false, request: { method: 'POST', url, body: payload }, modelName: model.modelName,
+    // The control plane adds an AI gateway to a region that has none: said before sending.
+    newGateway: !options.deployed.some((m) => m.region === region),
+  };
+  if (body.send !== true) return out;
+  const res = await request('POST', url, { headers: cp.headers, body: JSON.stringify(payload), timeout: 120000, verifyTls: cp.verifyTls });
+  let json = {};
+  try {
+    json = JSON.parse(res.text);
+  } catch { /* reported below */ }
+  if (res.status >= 300) throw new Error(`deploying ${model.modelName}: HTTP ${res.status}: ${cpError(res)}`);
+  return { ...out, sent: true, status: res.status, id: typeof json.id === 'string' ? json.id : '' };
+}
+
 // customConnect: what a client sees on that gateway: its version (GET /v1/info) and the
 // models its key can use (GET /v1/models).
 async function customConnect(body) {
@@ -2667,6 +2772,16 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJson(req);
       return send(res, 200, url.pathname.endsWith('/delete') ? await cpDeleteKey(body) : await cpCreateKey(body));
+    } catch (err) {
+      return send(res, 400, { error: /certificate/i.test(err.message)
+        ? `${err.message} (untick "Verify TLS certificate" for a sandbox control plane)` : err.message });
+    }
+  }
+
+  if (req.method === 'POST' && (url.pathname === '/api/cp/deploy/options' || url.pathname === '/api/cp/deploy')) {
+    try {
+      const body = await readJson(req);
+      return send(res, 200, url.pathname.endsWith('/options') ? await cpDeployOptions(body) : await cpDeploy(body));
     } catch (err) {
       return send(res, 400, { error: /certificate/i.test(err.message)
         ? `${err.message} (untick "Verify TLS certificate" for a sandbox control plane)` : err.message });
