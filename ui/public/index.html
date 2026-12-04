@@ -263,8 +263,41 @@
             <input type="checkbox" name="probeGuardrails"> Test guardrails (one harmful-content probe per model)</label>
           <label class="check-inline" title="Sends each chat model with jailbreak detection a mild prompt-attack request and expects HTTP 422 jailbreak_violation_error. Counts against the model's rate limit and guardrail usage.">
             <input type="checkbox" name="probeJailbreak"> Test jailbreak detection (one prompt-attack probe per model)</label>
-          <label class="check-inline" title="Sends each model with a rate limit one burst of parallel requests, larger than the limit allows, and expects some to get 429 with Retry-After. Uses up the deployment's limit for a few seconds; deployments that need more than 150 requests are skipped.">
-            <input type="checkbox" name="probeRateLimit"> Test rate limits (one burst per limited model)</label>
+          <label class="check-inline" title="Sends each model one more request under each of its other names in the config: the deployment's name and its id, next to the modelName every probe uses. Each must be answered.">
+            <input type="checkbox" name="probeModelRefs"> Test model name and id (one request each, next to modelName)</label>
+          <label class="check-inline" title="One burst: parallel requests, more than the limit allows at once, and some must get 429 with Retry-After. Clients: several clients arriving over time, each sending 1 or 2 requests, compared with what the limit should refuse. Uses up the deployment's limit for a few seconds; at most 150 requests are sent, so more than 75 clients send 1 request each.">
+            <input type="checkbox" name="probeRateLimit"> Test rate limits</label>
+          <div class="rate-options" id="rate-options" hidden>
+            <label>Traffic
+              <select name="rateClients">
+                <option value="">One burst (all at once)</option>
+                <option value="5">5 clients</option>
+                <option value="10">10 clients</option>
+                <option value="20">20 clients</option>
+                <option value="30">30 clients</option>
+                <option value="50">50 clients</option>
+                <option value="75">75 clients</option>
+                <option value="100">100 clients (1 request each)</option>
+                <option value="150">150 clients (1 request each)</option>
+              </select>
+            </label>
+            <label>Requests per client
+              <select name="rateRequests">
+                <option value="">1 or 2 (mixed)</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+              </select>
+            </label>
+            <label>Clients start over
+              <select name="rateWindow">
+                <option value="">10 seconds</option>
+                <option value="0">at once</option>
+                <option value="5">5 seconds</option>
+                <option value="30">30 seconds</option>
+                <option value="60">60 seconds</option>
+              </select>
+            </label>
+          </div>
           <label class="check-inline" title="Submits a two-request batch to each model with batch enabled and waits up to 5 minutes for its results. The probe's files are deleted afterwards.">
             <input type="checkbox" name="probeBatch"> Test batch (a two-request batch per batch model)</label>
         </section>
@@ -419,12 +452,18 @@
                 <option value="__other">Other (type a name)…</option>
               </select>
               <input name="customModel" placeholder="model name" hidden>
+              <select name="modelAs" class="sandbox-only" title="What the request's &quot;model&quot; carries: the model's modelName, the deployment's name, or its id, from the gateway config">
+                <option value="modelName">send its modelName</option>
+                <option value="name">send its name</option>
+                <option value="id">send its id</option>
+              </select>
               <select name="requestType" title="The endpoint to call">
                 <option value="auto">Chat or embeddings (by model)</option>
                 <option value="chat">Chat completions</option>
                 <option value="embeddings">Embeddings</option>
                 <option value="moderations">Moderations (/v1/moderations)</option>
                 <option value="batch">Batch (/v1/files + /v1/batches)</option>
+                <option value="ratelimit">Rate limit test (clients)</option>
               </select>
             </label>
             <label>Cache
@@ -447,6 +486,39 @@
             </label>
             <label class="narrow" title="For embeddings requests: sent as &quot;dimensions&quot;. Empty: not sent, the model's default size is returned.">Dimensions
               <input name="dimensions" type="number" min="1" max="99999" placeholder="default">
+            </label>
+          </div>
+          <div class="play-row" id="play-rate" hidden>
+            <label>Clients
+              <select name="playRateClients">
+                <option value="5">5</option>
+                <option value="10" selected>10</option>
+                <option value="20">20</option>
+                <option value="30">30</option>
+                <option value="50">50</option>
+                <option value="75">75</option>
+                <option value="100">100 (1 request each)</option>
+                <option value="150">150 (1 request each)</option>
+              </select>
+            </label>
+            <label>Requests per client
+              <select name="playRateRequests">
+                <option value="mix">1 or 2 (mixed)</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+              </select>
+            </label>
+            <label>Clients start over
+              <select name="playRateWindow">
+                <option value="0">at once</option>
+                <option value="5">5 seconds</option>
+                <option value="10" selected>10 seconds</option>
+                <option value="30">30 seconds</option>
+                <option value="60">60 seconds</option>
+              </select>
+            </label>
+            <label class="narrow" title="Requests per minute. Empty: the model's rateLimit from the config (a custom endpoint has none, so the result is then not compared with a limit).">Limit / min
+              <input name="playRateLimit" type="number" min="1" max="100000" placeholder="config">
             </label>
           </div>
           <details>
@@ -486,6 +558,8 @@
             <button type="submit" id="play-send" class="cta"><span>Send</span><span class="cta-arrow" aria-hidden="true">›</span></button>
             <button type="button" id="play-again" disabled title="Send the last request again, e.g. to see a cache HIT">Send again</button>
             <button type="button" class="link" id="play-new" title="Replace the prompt with a new random question">New question</button>
+            <button type="button" class="link" id="play-guardrail" title="Fill in the doctor's harmful-content probe: a model with guardrails should refuse it with HTTP 422 guardrail_violation_error">Guardrail probe</button>
+            <button type="button" class="link" id="play-jailbreak" title="Fill in the doctor's prompt-attack probe: a model with jailbreak detection should refuse it with HTTP 422 jailbreak_violation_error">Jailbreak probe</button>
             <button type="button" class="link" id="play-clear">Clear</button>
             <span id="play-msg" class="muted small"></span>
           </div>
