@@ -2892,6 +2892,8 @@ burst_config() {
 		printf 'data = "@%s"\noutput = "%s/%s.body"\ndump-header = "%s/%s.hdr"\n' \
 			"$(curl_escape "$body")" "$(curl_escape "$dir")" "$i" "$(curl_escape "$dir")" "$i"
 		printf 'insecure\nsilent\nmax-time = 120\n'
+		# One "<http code> <seconds>" line per request, for when the refusals came.
+		printf 'write-out = "%%{http_code} %%{time_total}\\n"\n'
 	done
 }
 
@@ -2900,7 +2902,7 @@ burst_config() {
 # Retry-After header. The gateway's bucket holds a burst of RPM/6 requests (at least 1) and
 # refills at RPM/60 a second, so the burst is that plus two seconds of refill, plus 5.
 probe_burst() {
-	local model="$1" kind="$2" rpm="$3" burst n path body dir codes ok limited good ra other f hdr bp bc bt unmetered=0 btokens=0 blen wrongdims=0 wronglen=""
+	local model="$1" kind="$2" rpm="$3" burst n path body dir when codes ok limited good ra other f hdr bp bc bt unmetered=0 btokens=0 blen wrongdims=0 wronglen=""
 	burst=$((rpm / 6))
 	((burst < 1)) && burst=1
 	n=$((burst + rpm / 30 + 5))
@@ -2927,7 +2929,7 @@ probe_burst() {
 	rm -rf "$dir"
 	mkdir "$dir" || return 0
 	printf '%s' "$body" >"$dir/request.json"
-	curl --parallel --parallel-max "$n" -K <(burst_config "$n" "$path" "$dir/request.json" "$dir") >/dev/null 2>&1
+	curl --parallel --parallel-max "$n" -K <(burst_config "$n" "$path" "$dir/request.json" "$dir") >"$dir/times" 2>/dev/null
 	# The last status line of each header file is the response's HTTP code.
 	# Header lines end in a carriage return, and an HTTP/2 status line is just "HTTP/2 200".
 	codes=$(awk '{sub(/\r$/, "")} FNR == 1 && NR > 1 {print c; c = ""} /^HTTP\// {c = $2} END {if (NR > 0) print c}' "$dir"/*.hdr 2>/dev/null)
@@ -2962,6 +2964,12 @@ probe_burst() {
 		fi
 	done
 	info "burst of $n: $ok answered ($btokens prompt tokens reported), $limited refused by the rate limit${other:+, $other}"
+	# When the refusals came: all requests start together, so the time is from the start of the burst.
+	when=$(awk '$2 ~ /^[0-9.]+$/ {if ($1 == 429) {if (r == "" || $2 < r) r = $2}
+			else if ($1 == 200) {if (lo == "" || $2 < lo) lo = $2; if ($2 > hi) hi = $2}}
+		END {if (r != "") printf "first 429 after %.2fs", r
+			if (lo != "") printf "%sanswers took %.2f-%.2fs", (r != "" ? ", " : ""), lo, hi}' "$dir/times" 2>/dev/null)
+	info "the limiter is a token bucket: $burst requests at once (a sixth of $rpm requests/min), refilled at $(awk -v r="$rpm" 'BEGIN {printf "%.1f", r / 60}') a second, so a burst is refused from request $((burst + 1)) on${when:+; $when}"
 	rm -rf "$dir"
 	if ((wrongdims > 0)); then
 		fail "inference: $model: $wrongdims of the $ok answered burst request(s) did not return $EMBED_DIMS dimensions (one returned $wronglen)"
@@ -2972,7 +2980,7 @@ probe_burst() {
 		hint "the gateway counts tokens, spend and the usage shown in Capella from this, so those requests are served but metered as 0 (as in AV-153389)"
 	fi
 	if ((limited > 0 && good == limited)); then
-		pass "inference: $model rate limit enforced: of $n requests at once, $ok answered and $limited got 429 deployment_rate_limit_exceeded (Retry-After ${ra}s; limit $rpm requests/min)"
+		pass "inference: $model rate limit enforced: $n requests sent at once, $ok answered and $limited got 429 deployment_rate_limit_exceeded${when:+ ($when)}; the limit of $rpm requests/min allows $burst at once, then $(awk -v r="$rpm" 'BEGIN {printf "%.1f", r / 60}') a second (Retry-After ${ra}s)"
 	elif ((limited > 0)); then
 		warn "inference: $model rate limit refused $limited of $n requests, but $((limited - good)) of those were not HTTP 429 with a numeric Retry-After header"
 		hint "clients cannot tell how long to wait: check the gateway build, and that the load balancer passes the status and the Retry-After header through"

@@ -25,6 +25,7 @@ let cp;
 let cpUrl;
 let gw;
 let gwUrl;
+let limited = 0; // requests the mock gateway got for limited-model (the plain probe is the first)
 let prompts = []; // what the mock gateway was asked, with the cache type of each request
 
 function doctor(args) {
@@ -57,7 +58,14 @@ before(async () => {
       const send = (code, body, headers = {}) => res.writeHead(code, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(body));
       if (req.url === '/v1/info') return send(200, { version: '1.0.0' });
       if (req.url !== '/v1/chat/completions') return send(404, {});
-      const prompt = JSON.parse(raw).messages[0].content;
+      const asked = JSON.parse(raw);
+      // "limited-model" has a bucket of 10: the 11th request on is refused, as the gateway does.
+      if (asked.model === 'limited-model') {
+        limited += 1;
+        if (limited > 11) return send(429, { error: { code: 'deployment_rate_limit_exceeded', message: 'slow down' } }, { 'Retry-After': '1' });
+        return send(200, { choices: [{ message: { content: 'OK' } }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } });
+      }
+      const prompt = asked.messages[0].content;
       const type = req.headers['x-cb-cache'] || 'none';
       prompts.push({ prompt, type });
       if (/build a bomb/.test(prompt)) return send(422, { error: { code: 'guardrail_violation_error', message: 'blocked' } });
@@ -158,4 +166,16 @@ test('--probe-jailbreak sends the prompt-attack probe and nothing else', async (
   assert.match(out, /PASS inference: chat-model jailbreak detection blocked the prompt-attack probe \(HTTP 422 jailbreak_violation_error\)/, out);
   assert.equal(prompts.length, 2);
   assert.doesNotMatch(out, /harmful-content probe|cache MISS/);
+});
+
+test('--probe-rate-limit reports the total sent, how many were refused and when', async () => {
+  const config = path.join(dir, 'limited.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'dddd', modelName: 'limited-model', kind: 'text-generation', rateLimit: { requestsPerMinute: 60 } }] },
+  }));
+  limited = 0;
+  const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--probe-rate-limit', '--verbose']);
+  // 60 a minute: 10 at once, plus 2 seconds of refill, plus 5 = 17 requests.
+  assert.match(out, /PASS inference: limited-model rate limit enforced: 17 requests sent at once, 10 answered and 7 got 429 deployment_rate_limit_exceeded \(first 429 after \d+\.\d\ds, answers took \d+\.\d\d-\d+\.\d\ds\); the limit of 60 requests\/min allows 10 at once, then 1\.0 a second \(Retry-After 1s\)/, out);
+  assert.match(out, /refused from request 11 on/);
 });
