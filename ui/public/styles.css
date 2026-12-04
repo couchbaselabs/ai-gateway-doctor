@@ -146,6 +146,37 @@ code { color: var(--text-strong); }
 .brand h1 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text-strong); letter-spacing: -0.01em; line-height: 1.2; }
 .brand p { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
+/* Environment tabs (Sandbox, Dev, Stage, Production) and the chosen environment's links */
+#env-tabs {
+  display: flex;
+  gap: 1px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px;
+  margin: 0 0 10px;
+}
+button.env-tab {
+  background: none;
+  border: 0;
+  border-radius: 999px;
+  flex: 1 1 auto;
+  padding: 5px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+button.env-tab:hover:not(:disabled) { background: none; color: var(--text-strong); }
+button.env-tab.active, button.env-tab.active:hover:not(:disabled) { background: var(--selected); color: var(--selected-text); }
+button.env-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+#env-box { display: flex; flex-direction: column; gap: 6px; margin: 0 6px 8px; font-size: 12px; }
+#env-links { display: flex; flex-wrap: wrap; gap: 6px; }
+#env-urls label { margin-top: 6px; }
+#env-urls .actions { margin-top: 8px; }
+.segmented input:disabled + span { opacity: 0.4; cursor: default; }
+#build-section[hidden], #console-bar[hidden], #links-bar[hidden], #version-bar[hidden], .pane-head[hidden], .tab[hidden] { display: none; }
+
 .pane-title {
   font-size: 11px;
   font-weight: 600;

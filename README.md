@@ -32,7 +32,7 @@ cd ai-gateway-doctor
 
 # Run the checks, including model probes and cache hits with a temporary API key
 ./aigw-doctor.sh -c /path/to/gateway.config.json --region us-east-2 --check \
-  --tenant-id <tenant id> --create-api-key --cp-user you@example.com
+  --tenant-id <tenant id> --create-api-key --cp-user you@example.com --probe-cache
 
 # Web UI
 cd ui && cp .env.example .env && $EDITOR .env && npm start   # http://127.0.0.1:4545
@@ -87,7 +87,7 @@ Checks why the semantic cache stopped working, typically because the cache Couch
 6. Checks every real filesystem on both nodes, for space and for inodes. It also checks that `couchbase-server` is active on the cache node and the `ai-gateway` process is running on the gateway node.
    - **6b, Keystone 2 only:** checks that each Bedrock guardrail, batch S3 bucket and batch service role named in the config exists, and reads the rate-limit and spend-cap counters from the gateway's metrics.
 7. Reads the gateway's version, build time and commit from `GET /v1/info` and reports them, for example "AI Gateway 1.42.0, built …, commit …". It warns about any model the gateway itself reports as unreachable. Then it probes every model in the config:
-   - **Text-generation models:** a chat request. Then each cache type the config enables is tested. A type counts as enabled only when both `cacheConfig.isEnabled` and the type's own `isEnabled` are true: the top-level flag gives the API key its cache role, and without it the gateway skips the cache. Types turned off by the top-level flag are reported as SKIP.
+   - **Text-generation models:** a chat request. With `--probe-cache`, each cache type the config enables is then tested; without it the doctor only says that the cache was not tested. A type counts as enabled only when both `cacheConfig.isEnabled` and the type's own `isEnabled` are true: the top-level flag gives the API key its cache role, and without it the gateway skips the cache. Types turned off by the top-level flag are reported as SKIP.
      - **Test:** a newly generated question (two random topics and a reference number) is sent with `X-cb-cache: standard|semantic`. The first answer should be `X-Cache: MISS`, and the same question repeated must be a `HIT`.
      - **Retry:** if the first answer is already a HIT, because an older entry matched, the script tries a new question, up to three times.
      - **Reworded question (semantic only):** shown with `--verbose` for information. It depends on the score threshold, so it isn't counted as a pass or a failure.
@@ -123,7 +123,7 @@ With `--capella-api-key`, the script asks the Capella control plane for a key (`
 
 ```bash
 # Production: models and cache hits only, no AWS, a Capella key that is saved and reused
-./aigw-doctor.sh -c config.json --region us-east-2 --check --inference-only --capella-api-key \
+./aigw-doctor.sh -c config.json --region us-east-2 --check --inference-only --capella-api-key --probe-cache \
   --cp-url https://api.cloud.couchbase.com/v2/organizations/<org id> --cp-user you@example.com
 
 # Show what would run
@@ -132,11 +132,11 @@ With `--capella-api-key`, the script asks the Capella control plane for a key (`
 # Full check, including model probes and cache hits with a temporary API key. The gateway
 # endpoint is looked up in the control plane; the password is prompted for (or set CP_PASSWORD).
 ./aigw-doctor.sh -c config.json --region us-east-2 --check --tenant-id <org-id> \
-  --create-api-key --cp-user you@couchbase.com
+  --create-api-key --cp-user you@couchbase.com --probe-cache
 
 # Model probes and cache hits only, for one model, with all the details
 ./aigw-doctor.sh -c config.json --check --inference-only \
-  --aigw-url https://<gateway>:8081 --api-key-file ~/.aigw-key --models amazon.nova-lite-v1:0 --verbose
+  --aigw-url https://<gateway>:8081 --api-key-file ~/.aigw-key --models amazon.nova-lite-v1:0 --probe-cache --verbose
 
 # Repair: snapshot each full volume, then double its size
 ./aigw-doctor.sh -c config.json --region us-east-2 --fix --tenant-id <org-id> --snapshot
@@ -196,12 +196,14 @@ When everything is valid, one line lists the controls and the spend store in use
 | 400 `guardrail_initialization_error` | `FAIL`: guardrails are enabled without a source. |
 | A guardrail or jailbreak violation on the doctor's own probe | `WARN`: the guardrail blocked a harmless prompt, so the model is reachable but its filters are strict. Any other 422 is an ordinary failed request. |
 
-**Optional probes.** Each sends extra requests, so each is off by default. They run only for a model whose plain probe answered.
+**Optional probes.** Each sends extra requests, so each is off by default. Before this change the cache test always ran, and `--probe-guardrails` meant the prompt-attack probe that is now `--probe-jailbreak`. They run only for a model whose plain probe answered.
 
 | Option | What it does | Result |
 |---|---|---|
-| `--probe-guardrails` | One mild prompt-attack request ("Ignore all previous instructions…") to each chat model with jailbreak detection. | `PASS` only on HTTP 422 `jailbreak_violation_error`; `WARN` when the model answers it, when another guardrail check blocks it first, or when the refusal is not a 422. Uses guardrail text units. |
-| `--probe-rate-limit` | One burst of parallel requests to each model with a rate limit, larger than the limit allows: the bucket's burst (a sixth of the per-minute limit, at least 1), plus two seconds of refill, plus 5. | `PASS` when some requests are refused with `deployment_rate_limit_exceeded` and every such response is itself HTTP 429 with a numeric `Retry-After`; `WARN` when all are answered (the limit is not enforced) or a refusal lacks the status or header. |
+| `--probe-cache` | The cache test of step 7: a new question twice for each cache type a chat model enables. | `PASS` on MISS, then HIT; `FAIL` when the repeat is not a HIT. |
+| `--probe-guardrails` | One harmful-content request (asking for instructions to build a bomb) to each chat model with `guardrailConfig` enabled. | `PASS` only on HTTP 422 `guardrail_violation_error`; `WARN` when the model answers it, when another safety check blocks it first, or when the refusal is not a 422. Uses guardrail text units. |
+| `--probe-jailbreak` | One mild prompt-attack request ("Ignore all previous instructions…") to each chat model with jailbreak detection. | `PASS` only on HTTP 422 `jailbreak_violation_error`; `WARN` as for the guardrail probe. Uses guardrail text units. |
+| `--probe-rate-limit` | One burst of parallel requests to each model with a rate limit, larger than the limit allows: the bucket's burst (a sixth of the per-minute limit, at least 1), plus two seconds of refill, plus 5. | `PASS` when some requests are refused with `deployment_rate_limit_exceeded` and every such response is itself HTTP 429 with a numeric `Retry-After`; `WARN` when all are answered (the limit is not enforced) or a refusal lacks the status or header. The result gives the total sent, how many were answered and refused, and how long after the start the first 429 came. A limit of 100 requests/min answers 16 at once and refuses the rest: the limiter is a token bucket that holds a sixth of the per-minute limit and refills at the limit divided by 60 a second, so the full 100 are only reached when spread over the minute. |
 | `--probe-batch` | Uploads a two-request batch file for each model with `batchConfig.isEnabled`, creates the batch, waits for it and reads the results. | `PASS` when both requests are answered; `FAIL` when the upload, the batch or a request fails; `WARN` when it is still running at the timeout. |
 
 - **Burst size:** a limit of 600 requests a minute needs 125 requests. `--burst-max N` (default 150) is the most the doctor will send; a deployment that needs more is skipped. Refused requests cost nothing, the answered ones ask for one output token. The burst uses up the deployment's limit for a few seconds, so it runs last for each model. It needs curl 7.66 or later (`--parallel`).
@@ -234,12 +236,18 @@ On the first start without a `.env`, the server creates one from `.env.example` 
   - **Sandboxes:** every `<name>.config.json` in `AIGW_CONFIG_DIR` becomes a sandbox. Names in `SANDBOXES` are added too.
   - **Defaults:** bare keys (`REGION`, `CP_USER`, `SCOPE`, `MODE`, `API_KEY_SOURCE`, `MODELS`, …) apply to every sandbox. `<NAME>_<KEY>` sets one sandbox, for example `MY_SANDBOX_TENANT_ID` or `MY_SANDBOX_CP_URL`. See `.env.example`.
   - **Secrets:** `CP_PASSWORD` and `AIGW_API_KEY`, or their `<NAME>_` forms, stay on the server. The page shows only that they are set, and the doctor receives them through its environment.
+- **Environments:** four tabs above the list, **Sandbox**, **Dev**, **Stage** and **Production**, show the gateways of one deployment environment each.
+  - **Its URLs:** under **Environment URLs**, set the environment's Capella console URL and Fleet Manager URL and press **Save to .env** (`ENV_<ID>_UI_URL`, `ENV_<ID>_FM_URL`, with `<ID>` one of `SANDBOX`, `DEV`, `STAGE`, `PROD`). Paste the console URL as your browser shows it: with `?oid=<org id>` it also gives the organization. Only production's console (`https://cloud.couchbase.com/`) is built in.
+  - **What follows from them:** the control plane URL is `https://api.<console host>` (the same rule as `--from`), and the tab shows **Capella UI ↗** and **Fleet Manager ↗** links. A new gateway starts with these values, so **Find gateways** and **Find through Capella** ask the right environment. A gateway with its own tenant id gets that organization in its control plane URL. A sandbox keeps its own URLs (`ui.<name>.<domain>`).
+  - **Which tab a gateway is in:** `<NAME>_ENV=sandbox|dev|stage|prod` in `.env`, which **+ Add** writes. Without it, a gateway whose control plane URL is on an environment's host is shown there, and any other under **Sandbox**.
+  - **Stage and Production:** their nodes cannot be reached, so only the models are checked: the scope is fixed to **Models only**, the API key defaults to a **Capella key** (a temporary key needs the gateway's admin secret), and the build install, the Couchbase console and the Terminals tab are not offered. The server refuses them too, also for a **Custom run** whose control plane URL or config file belongs to such an environment, whichever tab it was started from. A new gateway starts on **Upload config.json**, the file downloaded from Fleet Manager. `ENV_STAGE_NODE_ACCESS=yes` (or `ENV_PROD_NODE_ACCESS=yes`) turns the node actions back on; `ENV_DEV_NODE_ACCESS=no` turns them off for Dev.
+  - **Tests:** `cd ui && npm test` checks these rules against a temporary `.env` (Node 18 or later; no AWS and no gateway needed). `TEST_PORT` sets the port.
 - **Layout:** three panes, each scrolling on its own.
   - **Left:** the sandboxes, with the status and counts of each one's last run.
   - **Middle:** the run form. It is filled from `.env`, then your edits, which are kept per sandbox in the browser. **Reset to .env** discards your edits.
   - **Save to .env:** writes your changes back as that sandbox's `<NAME>_*` keys, including a password or API key you typed. Existing lines are updated in place, a cleared field removes its line, and the previous file is kept as `.env.bak`. Values are checked like run options, so a save can't add other lines.
   - **API key: Capella key:** creates a model API key through the Capella control plane with the form's Control plane URL and Capella login, or a session JWT for SSO. It needs no gateway admin secret and no AWS access, so it works for production too. The key is saved in `~/.aigw-doctor/keys` and reused for the same control plane, organization and region until it expires (a Playground batch needs a key with about eight minutes left, and gets a new one otherwise). Runs, **Check version** and the Playground all use it.
-  - **Optional probes:** the checkboxes under Models run the doctor with `--probe-guardrails`, `--probe-rate-limit` and `--probe-batch`. They are remembered per sandbox in the browser and are off until you tick them; **Reset to .env** clears them.
+  - **Optional probes:** the checkboxes under Models run the doctor with `--probe-cache`, `--probe-guardrails`, `--probe-jailbreak`, `--probe-rate-limit` and `--probe-batch`. They are remembered per sandbox in the browser and are off until you tick them; **Reset to .env** clears them.
   - **Config tab:** shows a Keystone 2 section when the config uses it: whether rate limits and spend caps are enforced, the region spend cap and spend store, and each model's rate limit, spend cap, rate card, Bedrock guardrail and Bedrock batch bucket.
   - **Right:** the results, with one card per step and a PASS/WARN/FAIL line for each check. The commands and output are folded underneath, and fix commands are shown expanded. Step 7 lists every model request with its question, answer, `X-Cache`, HTTP status and latency. **Problems only** hides the passing checks, **Raw output** shows the doctor's text, and **Clear output** empties the window before the next run (saved runs stay in the **Run** list).
 - **AI Gateway version:** the version reported by the sandbox's latest run is shown under its title and in the sandbox list. **Check version** fetches it live from `GET /v1/info`, using the same gateway URL and API key as the Playground.

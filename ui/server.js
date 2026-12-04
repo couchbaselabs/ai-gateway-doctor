@@ -59,7 +59,9 @@ const FLAGS = {
   createApiKey: '--create-api-key',
   skipInference: '--skip-inference',
   capellaApiKey: '--capella-api-key',
+  probeCache: '--probe-cache',
   probeGuardrails: '--probe-guardrails',
+  probeJailbreak: '--probe-jailbreak',
   probeRateLimit: '--probe-rate-limit',
   probeBatch: '--probe-batch',
 };
@@ -192,9 +194,126 @@ function envValue(env, sandbox, key) {
   return env[key] ?? '';
 }
 
+// ---------- environments (Sandbox, Dev, Stage, Production) ----------
+
+// The deployment environments a gateway can belong to. Their URLs come from .env
+// (ENV_<ID>_UI_URL, ENV_<ID>_FM_URL), not from here: only production's public console is
+// built in. nodeAccess: whether the gateway and cache nodes can be reached (Session
+// Manager or ssh); without it only the models are checked. ENV_<ID>_NODE_ACCESS=yes|no
+// overrides it.
+const ENVIRONMENTS = [
+  { id: 'sandbox', label: 'Sandbox', nodeAccess: true },
+  { id: 'dev', label: 'Dev', nodeAccess: true },
+  { id: 'stage', label: 'Stage', nodeAccess: false },
+  { id: 'prod', label: 'Production', nodeAccess: false, uiUrl: 'https://cloud.couchbase.com/' },
+];
+
+// envUrl: an environment URL as it may be saved and linked: https, a host, no login in it,
+// and no character that would break its .env line (spaces, quotes, backslashes, control
+// characters). Returns '' for anything else.
+function envUrl(value) {
+  const text = String(value ?? '').trim();
+  if (!text || /[\s"'\\\x00-\x1f\x7f]/.test(text)) return '';
+  try {
+    const u = new URL(text);
+    return u.protocol === 'https:' && u.hostname && !u.username && !u.password ? text : '';
+  } catch {
+    return '';
+  }
+}
+
+// consoleParts: the host of a console (or API) URL, the API host that serves it (api.<host>,
+// with a leading ui. or fm. dropped, as --from does in the script) and its organization id.
+function consoleParts(url) {
+  let host;
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:') return null;
+    host = u.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const orgId = (String(url).match(/[?&]oid=([0-9a-fA-F-]{8,64})/) || String(url).match(/\/organizations\/([0-9a-fA-F-]{8,64})/) || [])[1] || '';
+  return { host, apiHost: host.startsWith('api.') ? host : `api.${host.replace(/^(ui|fm)\./, '')}`, orgId };
+}
+
+// environmentList: the four environments with the URLs .env gives them and what follows
+// from the console URL: the control plane URL and, when the URL names it, the organization.
+function environmentList(env) {
+  return ENVIRONMENTS.map((e) => {
+    const key = `ENV_${e.id.toUpperCase()}`;
+    // A value in .env that cannot be used is named, so the page can say so.
+    const invalid = [`${key}_UI_URL`, `${key}_FM_URL`].filter((k) => env[k] && !envUrl(env[k]));
+    const uiUrl = envUrl(env[`${key}_UI_URL`]) || e.uiUrl || '';
+    const parts = consoleParts(uiUrl);
+    const cpBase = parts ? `https://${parts.apiHost}` : '';
+    const access = String(env[`${key}_NODE_ACCESS`] || '').toLowerCase();
+    return {
+      id: e.id,
+      label: e.label,
+      uiUrl,
+      fmUrl: envUrl(env[`${key}_FM_URL`]),
+      orgId: parts?.orgId || '',
+      cpBase,
+      cpUrl: cpBase && parts.orgId ? `${cpBase}/v2/organizations/${parts.orgId}` : cpBase,
+      invalid,
+      nodeAccess: /^(yes|true|1)$/.test(access) ? true : /^(no|false|0)$/.test(access) ? false : e.nodeAccess,
+    };
+  });
+}
+
+// entryEnvironment: the environment of a listed gateway: <NAME>_ENV in .env, else the
+// environment whose control plane host its own URLs name, else sandbox.
+function entryEnvironment(env, name, values, envs) {
+  const set = String(env[`${envPrefix(name)}_ENV`] || '').toLowerCase();
+  const named = envs.find((e) => e.id === set || (e.id === 'prod' && set === 'production'));
+  if (named) return named;
+  const hosts = [values.cpUrl, values.uiUrl].map((u) => consoleParts(u)?.apiHost).filter(Boolean);
+  return envs.find((e) => e.id !== 'sandbox' && e.cpBase && hosts.includes(consoleParts(e.cpBase).apiHost)) || envs[0];
+}
+
+// requestEnvironments: every environment a request touches. The listed gateway's own (else
+// the tab the page names, for a custom run), and whatever the request itself points at: the
+// environment whose control plane host its URLs name (cpUrl, from, uiUrl), and that of a
+// listed gateway whose config file it uses. The tab alone is not trusted: a custom run in
+// the Sandbox tab with a Stage control plane URL is a Stage request.
+function requestEnvironments(body) {
+  const env = readEnv();
+  const envs = environmentList(env);
+  const list = sandboxList(env);
+  const entry = list.find((s) => s.name === body.sandbox);
+  const found = new Set();
+  const named = envs.find((e) => e.id === (entry ? entry.env : String(body.environment || '')));
+  if (named) found.add(named);
+  const hosts = [body.cpUrl, body.from, body.uiUrl, entry?.values.cpUrl].map((u) => consoleParts(String(u || '').trim())?.apiHost).filter(Boolean);
+  for (const e of envs) if (e.cpBase && hosts.includes(consoleParts(e.cpBase).apiHost)) found.add(e);
+  let config = '';
+  try {
+    config = body.config ? fs.realpathSync(path.resolve(expandHome(String(body.config).trim()))) : '';
+  } catch { /* no such file: the run itself reports it */ }
+  for (const s of list) {
+    if (!config || !s.values.config) continue;
+    let own = '';
+    try {
+      own = fs.realpathSync(path.resolve(expandHome(s.values.config)));
+    } catch { /* a listed config that is gone */ }
+    if (own === config) found.add(envs.find((e) => e.id === s.env));
+  }
+  return found.size ? [...found] : [envs[0]];
+}
+
+// needNodeAccess: refuse what reaches the gateway or cache node when any environment the
+// request touches gives no access to them. The page hides those actions; this is the rule.
+function needNodeAccess(body, what) {
+  const e = requestEnvironments(body).find((x) => !x.nodeAccess);
+  if (!e) return;
+  throw new Error(`${e.label} gives no access to its nodes, so ${what} is not available there (ENV_${e.id.toUpperCase()}_NODE_ACCESS=yes in .env changes that)`);
+}
+
 // sandboxList: every *.config.json in AIGW_CONFIG_DIR plus the names in SANDBOXES, each
 // with its form defaults and which secrets .env holds for it (never the secrets).
 function sandboxList(env) {
+  const envs = environmentList(env);
   const names = new Map();
   const dir = env.AIGW_CONFIG_DIR && expandHome(env.AIGW_CONFIG_DIR);
   if (dir && fs.existsSync(dir)) {
@@ -212,8 +331,25 @@ function sandboxList(env) {
       if (v) values[field] = v;
     }
     values.config ||= discovered;
+    const environment = entryEnvironment(env, name, values, envs);
+    if (environment.id !== 'sandbox') {
+      // One console, Fleet Manager and control plane per environment (a sandbox has its own).
+      values.uiUrl ||= environment.uiUrl;
+      values.fmUrl ||= environment.fmUrl;
+      // The control plane URL names the gateway's own organization when it has one.
+      const org = values.orgId || values.tenantId || environment.orgId;
+      values.cpUrl ||= environment.cpBase && org ? `${environment.cpBase}/v2/organizations/${org}` : environment.cpBase;
+      for (const f of ['uiUrl', 'fmUrl', 'cpUrl']) if (!values[f]) delete values[f];
+    }
+    if (!environment.nodeAccess) {
+      // Only the models can be checked, with a key made through Capella unless .env names another.
+      values.scope = 'inference';
+      // A temporary key is made on the gateway with its admin secret, which needs AWS access.
+      const source = envValue(env, name, 'API_KEY_SOURCE');
+      values.keySource = /^(capella|file|paste)$/.test(source) ? source : 'capella';
+    }
     const secrets = Object.fromEntries(SECRETS.map((s) => [s, Boolean(envValue(env, name, s))]));
-    return { name, label: envValue(env, name, 'LABEL') || name, values, secrets };
+    return { name, label: envValue(env, name, 'LABEL') || name, env: environment.id, values, secrets };
   });
 }
 
@@ -243,6 +379,8 @@ const adding = new Set();
 function newSandbox(body) {
   const name = String(body.name || '').trim();
   if (!SANDBOX_NAME.test(name)) throw new Error('name: letters, digits and dashes, e.g. dev-1');
+  // ENV_<ID>_* keys in .env belong to the environments.
+  if (/^env(-|$)/i.test(name)) throw new Error('a name cannot start with "env": those .env keys hold the environments');
   const env = readEnv();
   if (adding.has(name.toLowerCase())) throw Object.assign(new Error(`sandbox ${name} is being added right now`), { status: 409 });
   if (sandboxList(env).some((s) => s.name.toLowerCase() === name.toLowerCase())) {
@@ -256,7 +394,16 @@ function newSandbox(body) {
     if (!pattern.test(value)) throw new Error(`invalid ${field}: ${value}`);
     lines.push(`${prefix}_${key}=${/\s/.test(value) ? `"${value}"` : value}`);
   }
+  lines.push(...environmentLine(body, prefix));
   return { name, env, prefix, lines };
+}
+
+// environmentLine: the <NAME>_ENV line for the environment a gateway is added to.
+function environmentLine(body, prefix) {
+  const id = String(body.environment || '').trim();
+  if (!id) return [];
+  if (!ENVIRONMENTS.some((e) => e.id === id)) throw new Error(`unknown environment: ${id}`);
+  return [`${prefix}_ENV=${id}`];
 }
 
 // newSandboxLines: as newSandbox, for a sandbox whose fetched config file is already in
@@ -270,6 +417,7 @@ function newSandboxLines(body) {
     const value = String(body[field] ?? '').trim();
     if (value && pattern.test(value)) lines.push(`${prefix}_${key}=${/\s/.test(value) ? `"${value}"` : value}`);
   }
+  lines.push(...environmentLine(body, prefix));
   return { name, env, prefix, lines };
 }
 
@@ -514,7 +662,14 @@ function saveSettings(body) {
     updates.set(`${prefix}_${key}`, value);
   }
   if (!updates.size) return { saved: [] };
+  writeEnvUpdates(updates, `${prefix}_`, `${sandbox}: saved from the UI`);
+  return { saved: [...updates.keys()].map((k) => (k.endsWith('PASSWORD') || k.endsWith('API_KEY') ? `${k} (secret)` : k)) };
+}
 
+// writeEnvUpdates: put KEY=value lines into .env. A line already there is replaced in
+// place; new ones join the last line whose key starts with GROUP (or a new block under
+// HEADER); an empty value removes the line. The old file is kept as .env.bak.
+function writeEnvUpdates(updates, group, header) {
   // Plain when safe, else quoted with the quote kind the value doesn't contain (the .env
   // reader takes quoted values literally), so a password is saved exactly as typed.
   const quote = (v) => {
@@ -541,13 +696,29 @@ function saveSettings(body) {
   const added = [...pending].filter(([, v]) => v !== '').map(([k, v]) => `${k}=${quote(v)}`);
   if (added.length) {
     let at = -1;
-    out.forEach((line, i) => { if ((keyOf(line) || '').startsWith(`${prefix}_`)) at = i; });
+    out.forEach((line, i) => { if ((keyOf(line) || '').startsWith(group)) at = i; });
     if (at >= 0) out.splice(at + 1, 0, ...added);
-    else out.push('', `# ${sandbox}: saved from the UI on ${new Date().toISOString().slice(0, 10)}`, ...added);
+    else out.push('', `# ${header} on ${new Date().toISOString().slice(0, 10)}`, ...added);
   }
   fs.writeFileSync(ENV_FILE, `${out.join('\n')}\n`, { mode: 0o600 });
   fs.chmodSync(ENV_FILE, 0o600);
-  return { saved: [...updates.keys()].map((k) => (k.endsWith('PASSWORD') || k.endsWith('API_KEY') ? `${k} (secret)` : k)) };
+}
+
+// saveEnvironment: write an environment's Capella console and Fleet Manager URLs to .env
+// (ENV_<ID>_UI_URL, ENV_<ID>_FM_URL). An empty value removes the line.
+function saveEnvironment(body) {
+  const e = ENVIRONMENTS.find((x) => x.id === body.id);
+  if (!e) throw new Error('unknown environment');
+  const key = `ENV_${e.id.toUpperCase()}`;
+  const updates = new Map();
+  for (const [field, name, label] of [['uiUrl', 'UI_URL', 'Capella URL'], ['fmUrl', 'FM_URL', 'Fleet Manager URL']]) {
+    if (!(field in body)) continue;
+    const value = String(body[field] ?? '').trim();
+    if (value && !envUrl(value)) throw new Error(`${label}: enter an https:// URL (no spaces or quotes, no login in it)`);
+    updates.set(`${key}_${name}`, value);
+  }
+  if (updates.size) writeEnvUpdates(updates, `${key}_`, `${e.label} environment: saved from the UI`);
+  return { saved: [...updates.keys()], environments: environmentList(readEnv()) };
 }
 
 // ---------- sandbox links (Capella UI, Fleet Manager) ----------
@@ -569,8 +740,11 @@ const linkCache = new Map();
 // environment share it).
 function knownDomain(env) {
   if (/^[\w.-]+$/.test(env.SANDBOX_DOMAIN || '')) return env.SANDBOX_DOMAIN;
-  const bases = [...linkCache.values()].map((c) => c.base);
-  for (const [key, value] of Object.entries(env)) if (/(^|_)CP_URL$/.test(key)) bases.push(webBase(value));
+  // ENV_SANDBOX_UI_URL names one sandbox (https://ui.<name>.<domain>/): its domain serves the others.
+  // Only sandboxes count: a Dev, Stage or Production host says nothing about sandboxes.
+  const one = webBase(environmentList(env)[0].cpUrl);
+  const bases = [one, ...[...linkCache.values()].filter((c) => c.sandbox).map((c) => c.base)];
+  for (const s of sandboxList(env)) if (s.env === 'sandbox') bases.push(webBase(s.values.cpUrl));
   const base = bases.find(Boolean);
   return base ? base.split('.').slice(1).join('.') : '';
 }
@@ -591,11 +765,16 @@ function rememberDomain(base) {
 async function sandboxLinks(body, learning = false) {
   const env = readEnv();
   const name = String(body.sandbox || '');
-  const ui = envValue(env, name, 'UI_URL');
-  const fm = envValue(env, name, 'FM_URL');
-  const values = sandboxList(env).find((s) => s.name === name)?.values || {};
-  let base = webBase(String(body.cpUrl || '') || envValue(env, name, 'CP_URL'));
+  // A listed gateway's values already hold its environment's URLs; a custom run has the tab's.
+  const entry = sandboxList(env).find((s) => s.name === name);
+  const values = entry?.values || {};
+  const tab = entry ? null : environmentList(env).find((e) => e.id !== 'sandbox' && e.id === body.environment);
+  const ui = values.uiUrl || tab?.uiUrl || '';
+  const fm = values.fmUrl || tab?.fmUrl || '';
+  let base = webBase(String(body.cpUrl || '') || values.cpUrl || tab?.cpUrl || '');
   let source = base ? 'control plane URL' : '';
+  // An environment's own links need no lookup on the gateway.
+  if (!base && (ui || fm) && (tab || (entry && entry.env !== 'sandbox'))) return { ui, fm, cpUrl: '', source: 'environment' };
   const key = `${name}|${body.config || values.config || ''}|${body.region || values.region || ''}`;
   if (!base && linkCache.has(key)) ({ base, source } = linkCache.get(key));
   const canLookUp = Boolean(body.config || values.config || body.tenantId || values.tenantId || body.aigwInstance || values.aigwInstance);
@@ -611,8 +790,9 @@ async function sandboxLinks(body, learning = false) {
     base = webBase(api);
     if (!base) throw new Error(`the gateway instance ${id} does not report a control plane URL`);
     source = `gateway ${id}`;
-    linkCache.set(key, { base, source });
-    rememberDomain(base);
+    const sandbox = entry ? entry.env === 'sandbox' : !body.environment || body.environment === 'sandbox';
+    linkCache.set(key, { base, source, sandbox });
+    if (sandbox) rememberDomain(base);
   }
   if (!base && SANDBOX_NAME.test(name)) {
     // No domain known yet: learn it from another sandbox whose gateway can be found.
@@ -1816,6 +1996,7 @@ async function openTerminal(body) {
   if ([...terminals.values()].filter((t) => !t.done).length >= MAX_TERMINALS) {
     throw new Error(`at most ${MAX_TERMINALS} terminals; close one first`);
   }
+  needNodeAccess(body, 'a terminal');
   const ctx = sandboxContext(body);
   const { args, title } = await terminalCommand(ctx, body.node, body);
   const rows = Math.min(Math.max(parseInt(body.rows, 10) || 30, 5), 300);
@@ -1878,6 +2059,8 @@ function buildArgs(body) {
   // Installing a gateway build is the one change the UI makes: the page asks first, and
   // the script then runs with --fix --yes. Everything else is dry-run or check.
   const build = body.installBuild && typeof body.installBuild === 'object' ? body.installBuild : null;
+  if (build) needNodeAccess(body, 'installing a build');
+  else if (body.inferenceOnly !== true) needNodeAccess(body, 'an infrastructure check (choose Models only)');
   if (!['dry-run', 'check'].includes(body.mode)) throw new Error('mode must be dry-run or check');
   const mode = build && build.install === true ? 'fix' : body.mode;
   const args = ['--config', existingFile(body.config, 'config'), `--${mode}`, '--verbose'];
@@ -2054,6 +2237,7 @@ const server = http.createServer(async (req, res) => {
       historyDir: HISTORY_DIR,
       // Domain of the sandboxes' Fleet Managers (fm.<sandbox>.<domain>), if set in .env.
       sandboxDomain: /^[\w.-]+$/.test(readEnv().SANDBOX_DOMAIN || '') ? readEnv().SANDBOX_DOMAIN : '',
+      environments: environmentList(readEnv()),
       sandboxes: list,
       custom: { run: runSummary(CUSTOM) },
     });
@@ -2078,6 +2262,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/sandboxes/save') {
     try {
       return send(res, 200, saveSettings(await readJson(req)));
+    } catch (err) {
+      return send(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/environments/save') {
+    try {
+      return send(res, 200, saveEnvironment(await readJson(req)));
     } catch (err) {
       return send(res, 400, { error: err.message });
     }
@@ -2141,6 +2333,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/console') {
     try {
       const body = await readJson(req);
+      needNodeAccess(body, 'the Couchbase console');
       const ctx = sandboxContext(body);
       const info = await consoleInfo(ctx);
       // The password is returned only when asked for, for the clipboard; it is not kept.
