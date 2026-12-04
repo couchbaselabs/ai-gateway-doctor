@@ -1050,12 +1050,12 @@ function aws(args) {
 
 // request: an HTTPS (or HTTP) call that, like the doctor's curl -k, accepts the sandbox's
 // self-signed certificates. Resolves to { status, headers, text, ms }.
-function request(method, url, { headers = {}, body, timeout = 120000, verifyTls = false } = {}) {
+function request(method, url, { headers = {}, body, timeout = 120000, verifyTls = false, agent } = {}) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const u = new URL(url);
     const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.request(u, { method, headers, timeout, rejectUnauthorized: verifyTls }, (res) => {
+    const req = lib.request(u, { method, headers, timeout, rejectUnauthorized: verifyTls, ...(agent ? { agent } : {}) }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({
@@ -1953,13 +1953,18 @@ async function playgroundRate(body, out) {
   if (waitMs > 0) await sleep(waitMs);
   const started = Date.now();
   const rows = [];
+  // One API key for all clients, and a connection of its own for each client (its second
+  // request reuses it), as separate applications would reach the gateway.
+  const Agent = (new URL(p.url).protocol === 'http:' ? http : https).Agent;
   await Promise.all(plan.map(async (count, i) => {
     await sleep(clients > 1 ? (i * window_ * 1000) / clients : 0);
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
     for (let r = 1; r <= count && !stopped; r += 1) {
       const sentAt = (Date.now() - started) / 1000;
       const row = { client: i + 1, request: r, sentAt, status: 0, ms: 0, retryAfter: '', code: '', inTokens: null };
       try {
-        const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls });
+        const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls, agent });
         let json = null;
         try { json = JSON.parse(res.text); } catch { /* not JSON */ }
         Object.assign(row, {
@@ -1974,6 +1979,9 @@ async function playgroundRate(body, out) {
       rows.push(row);
       lastSent.set(sentKey(p), Date.now());
       if (r < count) await sleep(500); // a second request follows the answer after half a second
+    }
+    } finally {
+      agent.destroy();
     }
   }));
   rows.sort((a, b) => a.sentAt - b.sentAt);
