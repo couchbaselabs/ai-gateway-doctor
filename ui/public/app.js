@@ -295,7 +295,8 @@ async function showRawConfig(box, button) {
 }
 
 // cacheVerdict: what the doctor's step 7 does with this model's cache, by the same rule:
-// a cache type is tested only when cacheConfig.isEnabled and the type are both on.
+// with "Test the cache" ticked (--probe-cache), a cache type is tested only when
+// cacheConfig.isEnabled and the type are both on.
 function cacheVerdict(m) {
   const chat = /text-generation/.test(m.kind);
   const types = ['standard', 'semantic'].filter((t) => m.cache[t]);
@@ -333,7 +334,7 @@ function renderConfig(c) {
     el('div', {}, el('strong', {}, c.file.split('/').pop()), ' ',
       el('span', { class: 'muted' }, `· modified ${new Date(c.modifiedAt).toLocaleString()}`)),
     el('div', { class: 'config-actions' },
-      el('span', { class: 'muted' }, `${c.models.length} models · ${chat} chat · cache tested on ${tested}`), rawBtn, fmBtn));
+      el('span', { class: 'muted' }, `${c.models.length} models · ${chat} chat · cache testable on ${tested}`), rawBtn, fmBtn));
 
   const store = el('article', { class: 'step info' },
     el('header', {}, el('h3', {}, 'Cache store')),
@@ -377,7 +378,7 @@ function renderConfig(c) {
           el('div', { class: 'pills' }, onOff('cache', cc.enabled), onOff('standard', cc.standard), onOff('semantic', cc.semantic),
             cc.conversational && onOff('conversational', true)),
           el('div', { class: 'muted small' }, [cc.defaultType && `default ${cc.defaultType}`, cc.expiry != null && `expiry ${cc.expiry}s`].filter(Boolean).join(' · ')),
-          el('div', { class: `small ${v.tested.length ? 'pass-text' : 'muted'}` }, v.tested.length ? `doctor tests: ${v.tested.join(', ')}` : v.note)),
+          el('div', { class: `small ${v.tested.length ? 'pass-text' : 'muted'}` }, v.tested.length ? `"Test the cache" covers: ${v.tested.join(', ')}` : v.note)),
         cc.semantic && section('Semantic cache',
           kv('embedding', cc.embeddingModel), kv('threshold', cc.threshold), kv('dimensions', cc.dimensions),
           kv('similarity', cc.similarity), kv('search', cc.searchType), kv('store', cc.store), kv('index', cc.index)),
@@ -1511,8 +1512,9 @@ async function lookupLinks(name) {
 
 // The optional probes (they send extra, billable requests) are chosen per sandbox and kept
 // in the browser only; a sandbox without a saved choice has them all off.
-const PROBES = ['probeGuardrails', 'probeRateLimit', 'probeBatch'];
-const PROBES_KEY = 'aigw-doctor-probes-v1';
+const PROBES = ['probeCache', 'probeGuardrails', 'probeJailbreak', 'probeRateLimit', 'probeBatch'];
+// v2: probeGuardrails used to be the jailbreak probe, so choices saved before are not reused.
+const PROBES_KEY = 'aigw-doctor-probes-v2';
 
 // storedMap: a JSON object from localStorage as a map without a prototype, so a sandbox
 // named "constructor" or "toString" is looked up like any other key.
@@ -1711,7 +1713,9 @@ function formBody() {
     cpPassword: models ? form.elements.cpPassword.value : '',
     models: models ? v('models') : '',
     embeddingDimensions: models ? v('embeddingDimensions') : '',
+    probeCache: models && form.elements.probeCache.checked,
     probeGuardrails: models && form.elements.probeGuardrails.checked,
+    probeJailbreak: models && form.elements.probeJailbreak.checked,
     probeRateLimit: models && form.elements.probeRateLimit.checked,
     probeBatch: models && form.elements.probeBatch.checked,
   });

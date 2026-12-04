@@ -257,8 +257,12 @@
           <label title="Sent as &quot;dimensions&quot; in every embeddings request; the vectors must then have this length. Empty: not sent, and the length is checked against the config's embeddingDimensions.">Embedding dimensions (empty: not sent)
             <input name="embeddingDimensions" type="number" min="1" max="99999" placeholder="e.g. 256, 512, 1024">
           </label>
-          <label class="check-inline" title="Sends each chat model with jailbreak detection a mild prompt-attack request and expects HTTP 422. Counts against the model's rate limit and guardrail usage.">
-            <input type="checkbox" name="probeGuardrails"> Test jailbreak detection (one prompt-attack probe per model)</label>
+          <label class="check-inline" title="Asks each chat model with the cache enabled a new question twice per cache type and expects MISS, then HIT. Off: the model is only probed once and the cache is not tested.">
+            <input type="checkbox" name="probeCache"> Test the cache (a MISS and a HIT per cache type)</label>
+          <label class="check-inline" title="Sends each chat model with guardrails a harmful-content request and expects HTTP 422 guardrail_violation_error. Counts against the model's rate limit and guardrail usage.">
+            <input type="checkbox" name="probeGuardrails"> Test guardrails (one harmful-content probe per model)</label>
+          <label class="check-inline" title="Sends each chat model with jailbreak detection a mild prompt-attack request and expects HTTP 422 jailbreak_violation_error. Counts against the model's rate limit and guardrail usage.">
+            <input type="checkbox" name="probeJailbreak"> Test jailbreak detection (one prompt-attack probe per model)</label>
           <label class="check-inline" title="Sends each model with a rate limit one burst of parallel requests, larger than the limit allows, and expects some to get 429 with Retry-After. Uses up the deployment's limit for a few seconds; deployments that need more than 150 requests are skipped.">
             <input type="checkbox" name="probeRateLimit"> Test rate limits (one burst per limited model)</label>
           <label class="check-inline" title="Submits a two-request batch to each model with batch enabled and waits up to 5 minutes for its results. The probe's files are deleted afterwards.">

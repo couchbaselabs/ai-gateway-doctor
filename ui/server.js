@@ -59,7 +59,9 @@ const FLAGS = {
   createApiKey: '--create-api-key',
   skipInference: '--skip-inference',
   capellaApiKey: '--capella-api-key',
+  probeCache: '--probe-cache',
   probeGuardrails: '--probe-guardrails',
+  probeJailbreak: '--probe-jailbreak',
   probeRateLimit: '--probe-rate-limit',
   probeBatch: '--probe-batch',
 };
