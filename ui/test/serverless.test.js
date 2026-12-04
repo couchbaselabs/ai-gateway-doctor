@@ -148,6 +148,19 @@ test('a bare couchbases:// connect string means a gateway without Couchbase', as
   assert.doesNotMatch(out, /dbCredKey is missing/);
 });
 
+test('a dry run of a gateway with a cache cluster says the cache test follows a repair', async () => {
+  const config = path.join(dir, 'cb.config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    modelServiceStoreConfig: { couchbaseConnectString: 'couchbases://cb.example.test', defaults: { dbCredKey: `${ORG}_cred` } },
+    modelConfig: { models: [{ id: 'cccc', modelName: 'chat-model', kind: 'text-generation', cacheConfig: { isEnabled: true, standardCache: { isEnabled: true } } }] },
+  }));
+  const out = await doctor(['--dry-run', '-c', config, '--region', 'us-east-1', '--tenant-id', ORG]);
+  assert.match(out, /then, after a repair with --fix: the cache test \(a MISS and a HIT per cache type\), also without --probe-cache/, out);
+  // Nothing is repaired in a dry run or a plain check, so the extra step does not run.
+  assert.doesNotMatch(out, /9\. After the repair/);
+  assert.doesNotMatch(await probeRun(), /9\. After the repair|cache MISS/);
+});
+
 // A config whose one chat model enables the standard cache, guardrails and jailbreak detection.
 function safetyConfig() {
   const config = path.join(dir, 'safety.config.json');

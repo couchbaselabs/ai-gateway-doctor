@@ -44,6 +44,9 @@
 #   8. --fix: grow the EBS volume behind each full filesystem (growpart +
 #      resize2fs/xfs_growfs) on either node, and restart couchbase-server if the
 #      admin API is still down, then re-check
+#   9. --fix only, after a repair of the cache cluster: the cache test of step 7 (a new
+#      question twice per cache type, expecting MISS, then HIT), whether or not
+#      --probe-cache was given, so a repair run ends with a confirmed cache HIT
 #
 # Modes:
 #   (default)         dry run: print every command, execute nothing
@@ -173,7 +176,8 @@
 #                          is then checked against the config's embeddingDimensions)
 #   --skip-inference       do not send inference requests
 #   --probe-cache          also test the cache of each chat model that enables it: a new
-#                          question twice per cache type, expecting MISS, then HIT
+#                          question twice per cache type, expecting MISS, then HIT.
+#                          After --fix repaired the cache cluster this test runs anyway
 #   --probe-jailbreak      also send each chat model with jailbreak detection a mild
 #                          prompt-attack probe and expect it to be blocked (HTTP 422)
 #   --probe-guardrails     the older name of --probe-jailbreak: the same prompt-attack
@@ -3640,6 +3644,13 @@ probe_chat() {
 			info "$model has the cache enabled; add --probe-cache to test that a repeated question is a cache HIT"
 		return 0
 	fi
+	probe_cache_types "$model" "$std" "$sem" "$threshold"
+}
+
+# probe_cache_types MODEL STANDARD SEMANTIC THRESHOLD: the cache test for each cache type
+# the model enables.
+probe_cache_types() {
+	local model="$1" std="$2" sem="$3" threshold="$4" name type
 	for name in standard semantic; do
 		[[ "$name" == standard ]] && type="$std" || type="$sem"
 		case "$type" in
@@ -3731,8 +3742,15 @@ probe_embedding() {
 	fi
 }
 
+# CACHE_ONLY: step 9, the cache test after a repair. The step then sends only the cache
+# test, to the chat models that enable a cache.
+CACHE_ONLY=false
 step_inference() {
-	step "7. Inference: model probes"
+	if $CACHE_ONLY; then
+		step "9. After the repair: cache test"
+	else
+		step "7. Inference: model probes"
+	fi
 	local models model kind std sem threshold dims rpm jb guard ref batch safety mname rc limits_on
 	# Without a control plane login, try the instance directly (often blocked by its security group).
 	[[ -z "$AIGW_URL" ]] && ! $CP_AUTH && [[ -n "$AIGW_PUBLIC" ]] && AIGW_URL="https://$AIGW_PUBLIC:8081"
@@ -3791,6 +3809,20 @@ step_inference() {
 		return 0
 	fi
 
+	if $CACHE_ONLY; then
+		local tested=false
+		info "the cache cluster was repaired: each chat model with a cache gets one MISS and one HIT per cache type, to confirm the cache works again"
+		while IFS=$'\t' read -r model kind std sem threshold dims rpm jb guard ref batch safety mname; do
+			[[ -n "$model" && "$kind" == *text-generation* ]] || continue
+			[[ "$std" == standard || "$sem" == semantic ]] || continue
+			tested=true
+			K2_RPM=""
+			probe_cache_types "$model" "$std" "$sem" "$threshold"
+		done <<<"$models"
+		$tested || skip "cache test after the repair: no chat model${MODELS_FILTER:+ matching --models} has a cache enabled in the config"
+		delete_api_key
+		return 0
+	fi
 	gateway_info || return 0
 	if $PROBE_CACHE; then
 		info "gateway $AIGW_URL; each model gets one probe, then one MISS and one HIT per cache type"
@@ -3878,6 +3910,8 @@ echo \"SERIAL \$(lsblk -dno SERIAL \"/dev/\$disk\" 2>/dev/null)\"")
 
 # fix_volume TARGET INSTANCE MOUNT: grow the EBS volume behind MOUNT, then its partition
 # and filesystem.
+FIX_GROWN=false      # set by fix_volume when it grew a filesystem
+CACHE_REPAIRED=false # --fix repaired the cache cluster: a volume grown or couchbase-server restarted
 fix_volume() {
 	local target="$1" inst="$2" mount="$3" label vol cur size asg state resized=false grow out
 	label=$(target_label "$target")
@@ -3955,7 +3989,7 @@ case \"\$fstype\" in
 esac
 df -h \"\$m\""
 	if [[ "$MODE" != fix ]] || { $resized && confirm "grow the partition and filesystem of $mount on $label?"; }; then
-		out=$(remote fix "$target" "$grow") && allowed fix && pass "fix: $mount on $label grown to ${size} GiB"
+		out=$(remote fix "$target" "$grow") && allowed fix && { pass "fix: $mount on $label grown to ${size} GiB"; FIX_GROWN=true; }
 		allowed fix && vindent <<<"$out"
 	fi
 }
@@ -3969,9 +4003,15 @@ step_fix() {
 		fix_volume "$(target_for "$CB_INSTANCE" "$CB_SSH")" "$CB_INSTANCE" /
 		note "only if the admin API is still down after the resize:"
 		remote fix "$(target_for "$CB_INSTANCE" "$CB_SSH")" "$restart" >/dev/null
+		note "then, after a repair with --fix: the cache test (a MISS and a HIT per cache type), also without --probe-cache"
 		return 0
 	fi
-	for m in $CB_FULL_MOUNTS; do any=true; fix_volume "$CB_TARGET" "$CB_INSTANCE" "$m"; done
+	for m in $CB_FULL_MOUNTS; do
+		any=true
+		FIX_GROWN=false
+		fix_volume "$CB_TARGET" "$CB_INSTANCE" "$m"
+		if $FIX_GROWN; then CACHE_REPAIRED=true; fi
+	done
 	for m in $AIGW_FULL_MOUNTS; do any=true; fix_volume "$AIGW_TARGET" "$AIGW_INSTANCE" "$m"; done
 
 	if [[ "$ADMIN_OK" != true && -n "${CB_TARGET:-}" ]]; then
@@ -3982,7 +4022,7 @@ step_fix() {
 		elif [[ -n "$CB_USER" ]] && ! check_admin &&
 			confirm "admin API still down; restart couchbase-server on $(target_label "$CB_TARGET")?"; then
 			remote fix "$CB_TARGET" "$restart" | vindent
-			check_admin
+			if check_admin; then CACHE_REPAIRED=true; fi
 		fi
 	elif ! $any; then
 		info "nothing to fix"
@@ -4118,6 +4158,12 @@ $INFRA && allowed check && token_counters_before
 step_inference
 $INFRA && step_token_usage
 $INFRA && step_fix
+# A repair run ends with a confirmed cache HIT: after --fix repaired the cache cluster the
+# cache test runs, also without --probe-cache.
+if $CACHE_REPAIRED; then
+	CACHE_ONLY=true
+	step_inference
+fi
 
 # ---------- summary ----------
 
