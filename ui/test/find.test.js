@@ -23,6 +23,19 @@ let cp;
 let cpUrl;
 let models = []; // what the mock control plane lists
 let refuse = false; // the mock control plane refuses the sign-in
+// The deploy form: the mock's serverless catalog, what the organization has deployed (null:
+// the listing the lookup tests use), and every model-creating POST it received.
+const NOVA = 'aaaaaaaa-0000-4000-8000-000000000001';
+const EMBED = 'aaaaaaaa-0000-4000-8000-000000000002';
+const CATALOG = [
+  { id: NOVA, modelName: 'amazon.nova-lite-v1:0', modelType: 'text-generation', modelProvider: 'amazon', modelServingMode: 'serverless', regions: ['eu-west-2', 'us-east-1', 'us-west-2'] },
+  { id: EMBED, modelName: 'cohere.embed-english-v3', modelType: 'embedding-generation', modelProvider: 'cohere', modelServingMode: 'serverless', regions: ['us-east-1'] },
+  { id: 'aaaaaaaa-0000-4000-8000-000000000003', modelName: 'meta.llama3-8b-instruct-v1:0', modelType: 'text-generation', modelProvider: 'meta', modelServingMode: 'serverless', regions: ['us-west-2'] },
+];
+let deployed = null;
+let posts = [];
+let postRefused = false;
+let cpCalls = []; // every other request the mock control plane received
 
 const model = (id, name, region, endpoint) => ({
   data: { id, modelConfig: { modelName: name, status: 'healthy', cloudConfig: { region: { name: region } } }, network: { endpoint } },
@@ -59,7 +72,27 @@ esac
     const url = new URL(req.url, 'https://x');
     const send = (code, body) => res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
     if (req.method === 'POST' && url.pathname === '/sessions') return refuse ? send(401, { message: 'bad credentials' }) : send(200, { jwt: 'test-jwt' });
-    if (url.pathname !== `/v2/organizations/${ORG}/languagemodels`) return send(404, {});
+    const org = `/v2/organizations/${ORG}/languagemodels`;
+    if (req.method !== 'POST') cpCalls.push(`${req.method} ${url.pathname.slice(org.length) || '/'}`);
+    if (req.method === 'GET' && url.pathname === `${org}/deployment-options`) {
+      // The real API refuses this listing without a page, and pages it.
+      if (!url.searchParams.get('page')) return send(422, { errorType: 'PaginationQueryParamRequired', message: "The query param 'page' is required." });
+      const page = Number(url.searchParams.get('page'));
+      return send(200, { cursor: { pages: { page, last: 2 } }, data: page === 1 ? CATALOG.slice(0, 2) : CATALOG.slice(2) });
+    }
+    if (req.method === 'GET' && url.pathname === `${org}/deployment-options/regions`) {
+      return send(200, { data: [{ regionName: 'us-east-1', displayName: 'US East (N. Virginia)' }, { regionName: 'us-west-2', displayName: 'US West (Oregon)' }] });
+    }
+    if (req.method === 'POST' && url.pathname === org) {
+      let text = '';
+      req.on('data', (c) => { text += c; });
+      return req.on('end', () => {
+        posts.push({ auth: req.headers.authorization, body: JSON.parse(text) });
+        return postRefused ? send(400, { code: 400, message: 'cannot create model with duplicate name' }) : send(202, { id: 'new-model-id' });
+      });
+    }
+    if (url.pathname !== org) return send(404, {});
+    if (url.searchParams.get('servingMode') === 'serverless' && deployed) return send(200, { cursor: { pages: { page: 1, last: 1 } }, data: deployed });
     return send(200, { cursor: { pages: { page: 1, last: 1 } }, data: url.searchParams.get('servingMode') ? [] : models });
   });
   await new Promise((resolve) => cp.listen(PORT + 5, '127.0.0.1', resolve));
@@ -260,4 +293,133 @@ test('the old lookup routes are gone: the page has one way in', async () => {
     const resp = await fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     assert.equal(resp.status, 404, route);
   }
+});
+
+// ---- The deploy form: POST /api/cp/deploy/options and /api/cp/deploy ----
+
+const serverless = (name, catalogId, modelName, region, rpm) => ({
+  data: { id: `id-${name}`, name, modelConfig: { modelCatalogId: catalogId, modelName, status: 'healthy', cloudConfig: { provider: 'aws', region: { name: region } },
+    ...(rpm ? { parameters: { limits: { requestsPerMinute: rpm } } } : {}) } },
+});
+
+// deploy: one call to a deploy route with a clean mock; returns the answer, the POSTs the
+// mock control plane received and its other calls.
+async function deploy(route, body, { have = [serverless('existing', NOVA, 'amazon.nova-lite-v1:0', 'us-east-1', 100)], refused = false, postFails = false } = {}) {
+  deployed = have;
+  refuse = refused;
+  postRefused = postFails;
+  posts = [];
+  cpCalls = [];
+  try {
+    const resp = await fetch(`${base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cpUrl, cpUser: 'me@example.test', cpPassword: 'secret', verifyTls: false, ...body }) });
+    return { status: resp.status, data: await resp.json(), posts, calls: cpCalls };
+  } finally {
+    deployed = null;
+    refuse = false;
+    postRefused = false;
+  }
+}
+const want = (more = {}) => ({ modelCatalogId: NOVA, region: 'us-west-2', name: 'my-nova', requestsPerMinute: '60', ...more });
+
+test('deploy options: the whole paged catalog, the regions and the deployed models, with GETs only', async () => {
+  const r = await deploy('/api/cp/deploy/options', {});
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.models.map((m) => m.modelName), ['amazon.nova-lite-v1:0', 'cohere.embed-english-v3', 'meta.llama3-8b-instruct-v1:0']); // both pages
+  assert.deepEqual(r.data.models[0].regions, ['us-east-1', 'us-west-2']); // not eu-west-2: the catalog has it, the regions listing does not
+  assert.deepEqual(r.data.regions.map((x) => x.name), ['us-east-1', 'us-west-2']);
+  assert.deepEqual(r.data.deployed, [{ id: 'id-existing', name: 'existing', modelCatalogId: NOVA, modelName: 'amazon.nova-lite-v1:0', region: 'us-east-1', status: 'healthy', requestsPerMinute: 100 }]);
+  assert.equal(r.posts.length, 0);
+  assert.ok(r.calls.length >= 4 && r.calls.every((c) => c.startsWith('GET ')), r.calls.join(', '));
+});
+
+test('show request: the request is built and checked, and nothing is sent to create a model', async () => {
+  const r = await deploy('/api/cp/deploy', want());
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.sent, false);
+  assert.deepEqual(r.data.request, { method: 'POST', url: `${cpUrl}/languagemodels`, body: {
+    servingMode: 'serverless', name: 'my-nova', modelCatalogId: NOVA, config: { provider: 'hostedAWS', region: 'us-west-2' },
+    parameters: { limits: { requestsPerMinute: 60 } } } });
+  assert.equal(r.data.newGateway, true); // no model of the organization in us-west-2 yet
+  assert.equal(r.posts.length, 0);
+  // Anything but send: true (the text "true" too) only shows the request.
+  for (const send of [undefined, 'true', 1, 'yes']) assert.equal((await deploy('/api/cp/deploy', want({ send }))).posts.length, 0, String(send));
+});
+
+test('deploy: with send the control plane receives exactly the request shown, once', async () => {
+  const shown = (await deploy('/api/cp/deploy', want())).data.request.body;
+  const r = await deploy('/api/cp/deploy', want({ send: true }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.sent, true);
+  assert.equal(r.data.id, 'new-model-id');
+  assert.equal(r.posts.length, 1);
+  assert.deepEqual(r.posts[0].body, shown);
+  assert.equal(r.posts[0].auth, 'Bearer test-jwt');
+  assert.deepEqual(r.calls.filter((c) => !c.startsWith('GET ')), []); // no DELETE, no pause, nothing else
+});
+
+test('deploy: no rate limit leaves the parameters out, and a second region with a model needs no new gateway', async () => {
+  const r = await deploy('/api/cp/deploy', want({ modelCatalogId: EMBED, region: 'us-east-1', name: 'embed one', requestsPerMinute: '' }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.request.body, { servingMode: 'serverless', name: 'embed one', modelCatalogId: EMBED, config: { provider: 'hostedAWS', region: 'us-east-1' } });
+  assert.equal(r.data.newGateway, false);
+});
+
+test('deploy: Stage and Production are refused before the control plane is asked, also with send', async () => {
+  const cases = [
+    [{ environment: 'stage' }, /not on Stage/],
+    [{ environment: 'prod' }, /not on Production/],
+    [{ environment: 'sandbox', cpUrl: `https://api.stage.example.test/v2/organizations/${ORG}` }, /not on Stage/], // the URL says Stage
+    [{ environment: 'dev', cpUrl: `https://api.cloud.couchbase.com/v2/organizations/${ORG}` }, /not on Production/],
+  ];
+  for (const [more, reason] of cases) {
+    for (const route of ['/api/cp/deploy', '/api/cp/deploy/options']) {
+      const r = await deploy(route, want({ send: true, ...more }));
+      assert.equal(r.status, 400, `${route} ${JSON.stringify(more)}`);
+      assert.match(r.data.error, reason);
+      assert.equal(r.posts.length, 0);
+      assert.deepEqual(r.calls, []); // not even a read
+    }
+  }
+  assert.equal((await deploy('/api/cp/deploy', want({ environment: 'dev' }))).status, 200); // Dev is allowed
+});
+
+test('deploy: input the catalog or the organization does not allow is refused with the reason, and nothing is posted', async () => {
+  const cases = [
+    [{ modelCatalogId: '' }, /pick a model/],
+    [{ modelCatalogId: 'aaaaaaaa-0000-4000-8000-00000000ffff' }, /not in the serverless catalog/],
+    [{ region: 'eu-west-1' }, /not offered in eu-west-1 \(it is in us-east-1, us-west-2\)/],
+    [{ region: 'eu-west-2' }, /not offered in eu-west-2/], // in the catalog, but not a region this organization can deploy in
+    [{ region: 'nowhere' }, /pick the region/],
+    [{ region: 'us-east-1' }, /already deployed in us-east-1 as "existing"/],
+    [{ name: 'existing' }, /name "existing" is already used/],
+    [{ name: '' }, /enter a name/],
+    [{ name: '-starts-with-dash' }, /enter a name/],
+    [{ name: 'x'.repeat(65) }, /enter a name/],
+    [{ name: 'bad/name' }, /enter a name/],
+    [{ requestsPerMinute: '0' }, /from 1 to 6000/],
+    [{ requestsPerMinute: '6001' }, /from 1 to 6000/],
+    [{ requestsPerMinute: '1.5' }, /from 1 to 6000/],
+    [{ requestsPerMinute: 'many' }, /from 1 to 6000/],
+  ];
+  for (const [more, reason] of cases) {
+    const r = await deploy('/api/cp/deploy', want({ send: true, ...more }));
+    assert.equal(r.status, 400, JSON.stringify(more));
+    assert.match(r.data.error, reason, JSON.stringify(more));
+    assert.equal(r.posts.length, 0, JSON.stringify(more));
+  }
+  for (const rpm of ['1', '6000']) assert.equal((await deploy('/api/cp/deploy', want({ requestsPerMinute: rpm }))).status, 200, rpm); // the edges are in
+});
+
+test('deploy: a refused sign-in and a refusal by the control plane are reported without the password', async () => {
+  const login = await deploy('/api/cp/deploy', want({ send: true }), { refused: true });
+  assert.equal(login.status, 400);
+  assert.match(login.data.error, /login as me@example.test failed \(HTTP 401\)/);
+  assert.equal(login.posts.length, 0);
+  const post = await deploy('/api/cp/deploy', want({ send: true }), { postFails: true });
+  assert.equal(post.status, 400);
+  assert.match(post.data.error, /deploying amazon.nova-lite-v1:0: HTTP 400: cannot create model with duplicate name/);
+  for (const r of [login, post]) assert.doesNotMatch(JSON.stringify(r.data), /secret/);
+  const shown = await deploy('/api/cp/deploy', want());
+  assert.doesNotMatch(JSON.stringify(shown.data), /secret|test-jwt/); // nor in the request shown
 });

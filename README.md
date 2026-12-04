@@ -304,6 +304,12 @@ On the first start without a `.env`, the server creates one from `.env.example` 
       - **Delete this key** removes the key you just created (`DELETE …/languageModelApiKeys/<key id>`).
       - **Saved keys:** with **Save the key on this machine** ticked (the default), the key is written to `~/.aigw-doctor/keys`, readable only by you. The **Saved key** list above then offers it again: pick one and leave the API key field empty. The server reads the key from the file, so it does not pass through the page. **Forget** removes the files from this machine; the key stays valid in Capella.
       - **Not saved:** the password and the JWT stay in the page. The URL, region and email are remembered in the browser.
+    - **Deploy a model (Sandbox and Dev only):** deploys one serverless model through the Capella control plane (`POST /v2/organizations/<org id>/languagemodels`). It signs in with the control plane URL and the login or JWT of **Create an API key**.
+      - **Load catalog** reads the serverless catalog, the regions and the models the organization has deployed (`GET` only).
+      - **You give:** the model, a region the catalog offers for it, a name (1 to 64 letters, digits, spaces, `.` `_` `-`) and a rate limit in requests per minute (1 to 6000; empty for no limit).
+      - **Show request** checks the input and shows the exact request without sending it. A model already deployed in that region, a name already used and a region the model is not offered in are refused here.
+      - **Deploy** sends the request shown, after you confirm it. Changing any input clears the request, so only what you saw is sent. A region without a model also gets an AI gateway from Capella; the form says so first.
+      - **Limits:** a deployment is a real, billed resource. The server refuses Stage and Production, also when their control plane URL is typed on the Sandbox tab. There is no pause or delete here: use the Capella console.
     - **TLS:** certificates are verified. Untick **Verify TLS certificate** for a self-signed gateway.
     - **Key:** the API key stays in the page and is never saved. The URL is remembered.
   - **Request type:** next to the model. A sandbox picks chat or embeddings from the model's kind; a custom endpoint lets you choose. Both can also send:

@@ -986,6 +986,121 @@ $('cp-key-delete').addEventListener('click', async () => {
   await loadSavedKeys(''); // its saved copy is removed with it
 });
 
+// ---- Deploy one serverless model through the Capella control plane (Sandbox and Dev) ----
+// The server checks the environment and the request; this block only fills the choices,
+// shows the request and asks before it is sent.
+let deployOptions = null; // { models, regions, deployed } of the last "Load catalog"
+let deployShown = ''; // the request the user was last shown, as text: only that one is sent
+
+function deployMessage(id, text, error = false) {
+  const el = $(id);
+  el.className = error ? 'error-text small' : 'muted small';
+  el.textContent = text;
+}
+
+function deployBody() {
+  const f = playForm.elements;
+  const { region: _keyRegion, ...signIn } = cpKeyBody();
+  return {
+    ...signIn, environment: selectedEnv, modelCatalogId: f.deployModel.value, region: f.deployRegion.value,
+    name: f.deployName.value.trim(), requestsPerMinute: f.deployRpm.value.trim(),
+  };
+}
+
+// The request shown stops being the one to send as soon as an input changes.
+function deployChanged() {
+  deployShown = '';
+  $('cp-deploy-request').hidden = true;
+  $('cp-deploy-send').disabled = true;
+}
+
+function fillDeployRegions() {
+  const f = playForm.elements;
+  const model = deployOptions?.models.find((m) => m.id === f.deployModel.value);
+  const keep = f.deployRegion.value;
+  f.deployRegion.replaceChildren();
+  const labels = new Map((deployOptions?.regions || []).map((r) => [r.name, r.label]));
+  const taken = new Set((deployOptions?.deployed || []).filter((d) => d.modelCatalogId === model?.id).map((d) => d.region));
+  for (const name of model?.regions || []) {
+    const o = new Option(`${name}${labels.get(name) ? ` · ${labels.get(name)}` : ''}${taken.has(name) ? ' (already deployed)' : ''}`, name);
+    o.disabled = taken.has(name);
+    f.deployRegion.add(o);
+  }
+  if (!f.deployRegion.options.length) f.deployRegion.add(new Option(model ? 'not offered in any region' : 'pick a model first', ''));
+  if ([...f.deployRegion.options].some((o) => o.value === keep && !o.disabled)) f.deployRegion.value = keep;
+  else f.deployRegion.value = [...f.deployRegion.options].find((o) => !o.disabled)?.value || '';
+  f.deployRegion.disabled = !model;
+  $('cp-deploy-show').disabled = !model;
+}
+
+$('cp-deploy-load').addEventListener('click', async () => {
+  const f = playForm.elements;
+  deployMessage('cp-deploy-load-msg', 'loading…');
+  $('cp-deploy-load').disabled = true;
+  try {
+    const { modelCatalogId: _m, region: _r, name: _n, requestsPerMinute: _l, ...body } = deployBody();
+    const resp = await fetch('/api/cp/deploy/options', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await resp.json();
+    if (!resp.ok) return deployMessage('cp-deploy-load-msg', data.error, true);
+    deployOptions = data;
+    f.deployModel.replaceChildren(new Option('pick a model', ''));
+    for (const m of data.models) f.deployModel.add(new Option(`${m.modelName} · ${m.modelType}`, m.id));
+    f.deployModel.disabled = false;
+    fillDeployRegions();
+    deployChanged();
+    const have = data.deployed.map((d) => `${d.name} (${d.modelName}, ${d.region}${d.requestsPerMinute ? `, ${d.requestsPerMinute}/min` : ''}${d.status ? `, ${d.status}` : ''})`);
+    deployMessage('cp-deploy-load-msg', `${data.models.length} models in the catalog. Deployed now: ${have.length ? have.join('; ') : 'none'}.`);
+  } catch (err) {
+    deployMessage('cp-deploy-load-msg', err.message, true);
+  } finally {
+    $('cp-deploy-load').disabled = false;
+  }
+});
+
+playForm.elements.deployModel.addEventListener('change', () => {
+  fillDeployRegions();
+  deployChanged();
+});
+for (const n of ['deployRegion', 'deployName', 'deployRpm']) playForm.elements[n].addEventListener('input', deployChanged);
+
+async function deployCall(send) {
+  const resp = await fetch('/api/cp/deploy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...deployBody(), send }) });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error);
+  return data;
+}
+
+$('cp-deploy-show').addEventListener('click', async () => {
+  deployChanged();
+  deployMessage('cp-deploy-msg', 'checking…');
+  try {
+    const data = await deployCall(false);
+    deployShown = `${data.request.method} ${data.request.url}\n${JSON.stringify(data.request.body, null, 2)}`;
+    $('cp-deploy-request').textContent = deployShown;
+    $('cp-deploy-request').hidden = false;
+    $('cp-deploy-send').disabled = false;
+    deployMessage('cp-deploy-msg', `Not sent. This is the request that "Deploy" sends.${data.newGateway ? ` There is no model in ${data.request.body.config.region} yet, so Capella also creates an AI gateway there.` : ''}`);
+  } catch (err) {
+    deployMessage('cp-deploy-msg', err.message, true);
+  }
+});
+
+$('cp-deploy-send').addEventListener('click', async () => {
+  if (!deployShown) return;
+  if (!window.confirm(`Deploy this model? It is a real, billed resource in Capella.\n\n${deployShown}`)) return;
+  $('cp-deploy-send').disabled = true;
+  deployMessage('cp-deploy-msg', 'deploying…');
+  try {
+    const data = await deployCall(true);
+    const sent = `${data.request.method} ${data.request.url}\n${JSON.stringify(data.request.body, null, 2)}`;
+    $('cp-deploy-request').textContent = sent;
+    deployShown = '';
+    deployMessage('cp-deploy-msg', `Deployment of ${data.modelName} accepted (HTTP ${data.status}${data.id ? `, id ${data.id}` : ''}). It takes a few minutes to become healthy: "Load catalog" shows its status.`);
+  } catch (err) {
+    deployMessage('cp-deploy-msg', err.message, true);
+  }
+});
+
 // keyChoice: the run form's API key choice, as the server needs it to get a key for a
 // sandbox: the typed key or key file, or what a Capella key needs (control plane and sign-in).
 function keyChoice(run) {
