@@ -64,8 +64,8 @@ const FLAGS = {
   skipInference: '--skip-inference',
   capellaApiKey: '--capella-api-key',
   probeCache: '--probe-cache',
-  probeGuardrails: '--probe-guardrails',
   probeJailbreak: '--probe-jailbreak',
+  probeHarmfulContent: '--probe-harmful-content',
   probeModelRefs: '--probe-model-refs',
   probeRateLimit: '--probe-rate-limit',
   probeBatch: '--probe-batch',
@@ -472,7 +472,7 @@ function doctorError(lines, what) {
   return new Error(said.length ? said.join(' ') : `${what} failed: ${lines.slice(-1)[0] || 'no output'}`);
 }
 
-// findGateways: the AI gateways of a tenant, found by the script with this machine's AWS
+// findGateways: the AI gateway instances of a tenant (what the config fetch needs), found by the script with this machine's AWS
 // credentials: in the given region, else in the script's default regions (us-east-1 and
 // us-east-2). Not in every region: that hangs for minutes when one cannot be reached.
 async function findGateways(body) {
@@ -508,23 +508,24 @@ function defaultFetchRegions() {
   return (process.env.AIGW_FETCH_REGIONS || 'us-east-1 us-east-2').split(/\s+/).filter(Boolean);
 }
 
-// findModels: the second way to find a tenant's gateways: its models, from the Capella
+// findModels: the first way to find a tenant's gateways: its models, from the Capella
 // control plane (AI Services, Models), with the gateway endpoint each region serves them
 // from. It needs a Capella sign-in: the login and password typed in the form, else CP_USER
 // and CP_PASSWORD from .env. The password goes to the script in its environment only.
 async function findModels(body) {
   const env = readEnv();
   const typedCp = String(body.cpUrl || '').trim().replace(/\/+$/, '');
-  if (typedCp && !OPTIONS.cpUrl[1].test(typedCp)) throw new Error('invalid Control plane URL');
+  // "skipped" errors: Capella was not asked at all, as opposed to a lookup that failed.
+  if (typedCp && !OPTIONS.cpUrl[1].test(typedCp)) throw Object.assign(new Error('the Control plane URL is not a usable https URL'), { skipped: true });
   const from = fromParts(body.from, body.tenantId);
   const cpUrl = typedCp || from.cpUrl;
-  if (!cpUrl) throw new Error('an organization id alone does not name the Capella environment: paste a Capella URL, or fill in Control plane URL');
+  if (!cpUrl) throw Object.assign(new Error('an organization id alone does not name the Capella environment: paste a Capella URL, or fill in Control plane URL'), { skipped: true });
   const user = String(body.cpUser || '').trim() || envValue(env, '', 'CP_USER');
   const password = (typeof body.cpPassword === 'string' && body.cpPassword) || envValue(env, '', 'CP_PASSWORD');
   if (!user || !password) {
-    throw new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`);
+    throw Object.assign(new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`), { skipped: true });
   }
-  if (!OPTIONS.cpUser[1].test(user)) throw new Error('the Capella login must be an email address');
+  if (!OPTIONS.cpUser[1].test(user)) throw Object.assign(new Error('the Capella login must be an email address'), { skipped: true });
   // The control plane's certificate is verified before the password is sent, unless the
   // form says this sandbox has an untrusted (private) certificate.
   const args = ['--list-models', '--check', '--cp-url', cpUrl, '--org-id', from.id, '--cp-user', user, ...(body.insecureTls === true ? ['--cp-insecure'] : [])];
@@ -550,6 +551,71 @@ async function findModels(body) {
   return { id: from.id, cpUrl, user, models, defaultRegions: defaultFetchRegions(), gateways: [...byKey.values()].sort((a, b) => a.region.localeCompare(b.region)) };
 }
 
+// findAll: what "Find gateways" does. The Capella control plane is asked first: it knows the
+// organization's models, the regions they are served in and the gateway endpoint of each.
+// AWS is then asked only for what the config fetch needs, the gateway instance, and only
+// in those regions (a Region the user typed wins). Without a Capella sign-in, or when that
+// lookup fails, AWS is searched as before and the answer says why Capella was not used. A
+// Capella answer is returned also when AWS cannot be asked: the models are still worth seeing.
+const FIND_MAX_REGIONS = 4;
+async function findAll(body) {
+  const typed = String(body.region || '').trim();
+  if (typed && !OPTIONS.region[1].test(typed)) throw new Error(`invalid region: ${typed}`);
+  const from = fromParts(body.from, body.tenantId); // a URL or id that names no organization is refused before any lookup
+  let capella = null;
+  const out = { id: from.id, cpUrl: from.cpUrl, user: '', models: [], endpoints: [], gateways: [], unsearched: [], searched: [], capellaError: '', capellaSkipped: false, awsError: '', awsClosed: false };
+  try {
+    capella = await findModels(body);
+    Object.assign(out, { cpUrl: capella.cpUrl, user: capella.user, models: capella.models, endpoints: capella.gateways });
+  } catch (err) {
+    out.capellaError = err.message;
+    out.capellaSkipped = err.skipped === true;
+  }
+  // Stage and Production give no AWS access: there Capella's answer is all there is, and
+  // the config is uploaded. AWS is not asked at all.
+  // Every hint of the environment counts: the tab (body.environment), the URL pasted, the
+  // control plane URL typed, and the one Capella answered for.
+  const typedCp = String(body.cpUrl || '').trim();
+  const closed = [typedCp, out.cpUrl].flatMap((cpUrl) => requestEnvironments({ ...body, cpUrl })).find((e) => !e.nodeAccess);
+  if (closed) {
+    out.awsError = `${closed.label} gives no AWS access, so the gateway instance was not looked up and the config cannot be fetched from there (ENV_${closed.id.toUpperCase()}_NODE_ACCESS=yes in .env changes that).`;
+    if (!capella) throw new Error(`${out.awsError} The Capella lookup gave nothing: ${out.capellaError}`);
+    out.awsClosed = true;
+    return out;
+  }
+  const named = capella ? [...new Set(capella.gateways.map((g) => g.region))].filter((r) => OPTIONS.region[1].test(r)) : [];
+  // Where AWS is asked: the typed region, else Capella's, else the script's default regions ('').
+  const regions = typed ? [typed] : named.length ? named.slice(0, FIND_MAX_REGIONS) : [''];
+  const answers = await Promise.all(regions.map((region) => findGateways({ from: body.from, tenantId: body.tenantId, region })
+    .catch((err) => ({ error: err.message, region }))));
+  const errors = [];
+  for (const a of answers) {
+    if (a.error) {
+      errors.push(regions.length > 1 ? `${a.region}: ${a.error}` : a.error);
+      continue;
+    }
+    out.gateways.push(...(a.gateways || []));
+    out.unsearched.push(...(a.unsearched || []));
+    out.searched.push(...(a.searched || []).filter((r) => !out.searched.includes(r)));
+  }
+  if (named.length > FIND_MAX_REGIONS && !typed) errors.push(`only ${regions.join(', ')} were searched: type a Region for the others`);
+  out.awsError = errors.join(' ');
+  // AWS answered and has no gateway for this organization: said in words, never an empty error.
+  if (!out.gateways.length && !out.awsError) {
+    out.awsError = `no AI gateway of this organization was found in ${out.searched.join(' and ') || regions.filter(Boolean).join(' and ') || defaultFetchRegions().join(' and ')}: type the Region of the gateway and search again.`;
+  }
+  // Nothing from either side: the lookup failed, and both reasons are worth reading.
+  if (!capella && !out.gateways.length) {
+    throw new Error(out.capellaSkipped ? out.awsError : `${out.awsError} The Capella lookup did not help either: ${out.capellaError}`);
+  }
+  // The endpoint Capella gives for a gateway's region, when the region has one endpoint.
+  for (const g of out.gateways) {
+    const there = out.endpoints.filter((e) => e.region === g.region && e.url);
+    g.endpoint = there.length === 1 ? there[0].url : '';
+  }
+  return out;
+}
+
 // addFetchedSandbox: add a sandbox whose config the script fetches from AWS: from the
 // secret named in the gateway's user data, else from the gateway's live config file.
 async function addFetchedSandbox(body) {
@@ -558,6 +624,7 @@ async function addFetchedSandbox(body) {
   const instance = String(body.gatewayInstance || '').trim();
   if (!OPTIONS.region[1].test(region) || !/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error('find the gateways first and pick one');
   const filled = { ...body, region, cpUrl: String(body.cpUrl || '').trim() || from.cpUrl };
+  needNodeAccess(filled, 'fetching the config from AWS (upload the config instead)');
   const { name, env } = newSandbox(filled); // name and values are checked before anything is fetched
   const dir = expandHome(env.AIGW_CONFIG_DIR || DEFAULT_CONFIG_DIR);
   if (fs.existsSync(path.join(dir, `${name}.config.json`))) throw Object.assign(new Error(`${name}.config.json already exists in ${dir}`), { status: 409 });
@@ -990,12 +1057,12 @@ function aws(args) {
 
 // request: an HTTPS (or HTTP) call that, like the doctor's curl -k, accepts the sandbox's
 // self-signed certificates. Resolves to { status, headers, text, ms }.
-function request(method, url, { headers = {}, body, timeout = 120000, verifyTls = false } = {}) {
+function request(method, url, { headers = {}, body, timeout = 120000, verifyTls = false, agent } = {}) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const u = new URL(url);
     const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.request(u, { method, headers, timeout, rejectUnauthorized: verifyTls }, (res) => {
+    const req = lib.request(u, { method, headers, timeout, rejectUnauthorized: verifyTls, ...(agent ? { agent } : {}) }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({
@@ -1893,13 +1960,18 @@ async function playgroundRate(body, out) {
   if (waitMs > 0) await sleep(waitMs);
   const started = Date.now();
   const rows = [];
+  // One API key for all clients, and a connection of its own for each client (its second
+  // request reuses it), as separate applications would reach the gateway.
+  const Agent = (new URL(p.url).protocol === 'http:' ? http : https).Agent;
   await Promise.all(plan.map(async (count, i) => {
     await sleep(clients > 1 ? (i * window_ * 1000) / clients : 0);
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
     for (let r = 1; r <= count && !stopped; r += 1) {
       const sentAt = (Date.now() - started) / 1000;
       const row = { client: i + 1, request: r, sentAt, status: 0, ms: 0, retryAfter: '', code: '', inTokens: null };
       try {
-        const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls });
+        const res = await request('POST', p.url, { headers: p.headers, body: JSON.stringify(p.payload), verifyTls: p.verifyTls, agent });
         let json = null;
         try { json = JSON.parse(res.text); } catch { /* not JSON */ }
         Object.assign(row, {
@@ -1914,6 +1986,9 @@ async function playgroundRate(body, out) {
       rows.push(row);
       lastSent.set(sentKey(p), Date.now());
       if (r < count) await sleep(500); // a second request follows the answer after half a second
+    }
+    } finally {
+      agent.destroy();
     }
   }));
   rows.sort((a, b) => a.sentAt - b.sentAt);
@@ -1959,6 +2034,9 @@ function rateSummary(rows, { clients, window: window_, per, rpm, limitsOff = fal
   const noLimit = limitsOff
     ? 'features.deploymentRateLimit is false in the config, so the gateway is not expected to enforce the model\'s limit: type a limit to compare with one anyway'
     : 'no limit is known for this model, so this does not show whether one is enforced: give the limit (requests per minute)';
+  // How far the refusals may be from the rule's band and still agree with it (the script's rule):
+  // a quarter of the band's top, at least 2.
+  const tol = Math.max(2, Math.floor((hi + 3) / 4));
   let verdict = 'warn'; let message; let hint = '';
   if (limited > 0 && good < limited) {
     message = `${limited} of ${total} requests were refused, but ${limited - good} of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header`;
@@ -1973,6 +2051,10 @@ function rateSummary(rows, { clients, window: window_, per, rpm, limitsOff = fal
       ? `${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s), with no limit to compare this with`
       : `no request was refused: ${what} and all were answered, with no limit to compare this with`;
     hint = noLimit;
+  } else if (limited > 0 && hi > 0 && (limited > hi + tol || limited < lo - tol)) {
+    // Refusals were expected, but far more or far fewer than the limit's rule gives.
+    message = `the rate limit refused ${limited} of ${total} requests, where its rule gives ${lo} to ${hi} (${limited > hi ? 'more than the rule gives: the limit is enforced lower than configured' : 'fewer than the rule gives: the limit is enforced higher than configured'}): ${what}; ${rule} (${firstText})`;
+    hint = 'more refusals: the gateway runs on several nodes that each hold a share of the limit, or other clients used the deployment during the test; fewer: the deployed config has a higher limit than the one shown here. Send again after a minute';
   } else if (limited > 0 && hi > 0) {
     verdict = 'pass';
     message = `rate limit enforced: ${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s); ${rule}, which gives about ${expected} refusal(s) for this traffic (${lo} to ${hi})`;
@@ -2439,17 +2521,9 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/models') {
+  if (req.method === 'POST' && url.pathname === '/api/find') {
     try {
-      return send(res, 200, await findModels(await readJson(req)));
-    } catch (err) {
-      return send(res, err.status || 400, { error: err.message });
-    }
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/gateways') {
-    try {
-      return send(res, 200, await findGateways(await readJson(req)));
+      return send(res, 200, await findAll(await readJson(req)));
     } catch (err) {
       return send(res, err.status || 400, { error: err.message });
     }

@@ -21,6 +21,7 @@ let gwUrl;
 let bucket; // the mock gateway's token bucket: 60 a minute, so 10 at once and 1 a second
 let caches = []; // the X-cb-cache header of each request
 let asked = []; // the "model" value of each request the mock gateway got
+let ports = []; // the client port of each request: one per connection
 
 before(async () => {
   gw = http.createServer((req, res) => {
@@ -30,6 +31,7 @@ before(async () => {
       const send = (code, body, headers = {}) => res.writeHead(code, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(body));
       const model = JSON.parse(raw).model;
       asked.push(model);
+      ports.push(req.socket.remotePort);
       caches.push(req.headers['x-cb-cache']);
       if (model === 'broken') return send(500, { error: { code: 'internal_error', message: 'boom' } });
       // "no-usage" answers without token usage; "lb-model" is refused by a bare 429.
@@ -81,6 +83,7 @@ async function post(route, body) {
   bucket = { tokens: 10, at: Date.now() / 1000 };
   asked = [];
   caches = [];
+  ports = [];
   const resp = await fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   return { status: resp.status, data: await resp.json() };
 }
@@ -126,6 +129,23 @@ test('rate limit test over the limit: totals, the first 429 and the expected ref
   assert.ok(asked.every((m) => m === 'id-1234')); // the test sends the model as chosen
   const refusedRow = r.data.rows.find((x) => x.status === 429);
   assert.deepEqual([refusedRow.code, refusedRow.retryAfter], ['deployment_rate_limit_exceeded', '1']);
+});
+
+test('refusals far from what the typed limit gives are a warning, not a pass', async () => {
+  // The mock holds 60 a minute (10 at once); against a typed limit of 240 (40 at once) it refuses far too many.
+  const r = await post('/api/playground/rate', custom({ rateClients: 60, rateRequests: '1', rateWindow: 0, rateLimit: '240' }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.rate.verdict, 'warn', r.data.rate.message);
+  assert.match(r.data.rate.message, /^the rate limit refused \d+ of 60 requests, where its rule gives \d+ to \d+ \(more than the rule gives: the limit is enforced lower than configured\)/);
+});
+
+test('the clients share one API key and each has a connection of its own', async () => {
+  const r = await post('/api/playground/rate', sandbox({ requestType: 'ratelimit', rateClients: 4, rateRequests: '2', rateWindow: 5 }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.rows.length, 8);
+  // 8 requests over 4 connections: a client's second request reuses its own, and no two clients
+  // share one, although each client is done before the next starts (a shared pool would reuse it).
+  assert.equal(new Set(ports).size, 4, JSON.stringify(ports));
 });
 
 test('a custom endpoint has no config: the limit is typed, or the result says none is known', async () => {

@@ -62,7 +62,7 @@
           </div>
           <h3>Gateway config</h3>
           <div class="segmented" role="radiogroup" aria-label="Config source">
-            <label><input type="radio" name="configSource" value="fetch" checked><span>Fetch from AWS</span></label>
+            <label><input type="radio" name="configSource" value="fetch" checked><span>Find and fetch</span></label>
             <label><input type="radio" name="configSource" value="upload"><span>Upload config.json</span></label>
             <label><input type="radio" name="configSource" value="path"><span>Path on this machine</span></label>
             <label><input type="radio" name="configSource" value="later"><span>Later</span></label>
@@ -76,13 +76,6 @@
             </label>
             <div class="row">
               <button type="button" class="small-btn" id="add-find">Find gateways</button>
-              <label id="add-gateway-label" hidden>AI gateway
-                <select name="gateway" id="add-gateway"></select>
-              </label>
-            </div>
-            <div class="hint" id="add-gateway-details" hidden></div>
-            <div class="row">
-              <button type="button" class="small-btn" id="add-find-cp">Find through Capella</button>
               <label>Capella password
                 <input type="password" name="cpPassword" autocomplete="off" placeholder="not saved; empty uses CP_PASSWORD from .env">
               </label>
@@ -90,11 +83,18 @@
                 <input type="checkbox" name="cpInsecure"> Accept an untrusted certificate</label>
             </div>
             <div class="hint" id="add-models" hidden></div>
-            <p class="hint" id="add-find-msg">Finds the organization's AI gateways in the Region below (the default regions when it is empty: us-east-1 and us-east-2, unless AIGW_FETCH_REGIONS names others) with this machine's AWS
-              credentials, then reads the config of the one you pick (from its Secrets Manager secret, else from the gateway
-              node) and saves it in the config folder. <strong>Find through Capella</strong> is a second way to find them: it signs in to
-              the Capella control plane with the Capella login below and this password (or CP_USER and CP_PASSWORD from .env) and lists
-              the organization's models and the gateway URL of each region.</p>
+            <div class="row">
+              <label id="add-gateway-label" hidden>AI gateway
+                <select name="gateway" id="add-gateway"></select>
+              </label>
+            </div>
+            <div class="hint" id="add-gateway-details" hidden></div>
+            <p class="hint" id="add-find-msg">Asks the Capella control plane first: it signs in with the Capella login below and this password (or CP_USER and
+              CP_PASSWORD from .env) and lists the organization's models and the gateway endpoint of each region. AWS is then used
+              only for the config: this machine's AWS credentials find the gateway instance in that region (a Region typed below
+              wins), and Add reads its config (from its Secrets Manager secret, else from the gateway node) and saves it in the
+              config folder. Without a Capella sign-in, AWS alone is searched: the Region below, else us-east-1 and us-east-2
+              (unless AIGW_FETCH_REGIONS names others).</p>
           </div>
           <label class="config-upload" hidden>Config file
             <input name="configFile" type="file" accept=".json,application/json">
@@ -260,7 +260,7 @@
           <label class="check-inline" title="Asks each chat model with the cache enabled a new question twice per cache type and expects MISS, then HIT. Off: the model is only probed once and the cache is not tested.">
             <input type="checkbox" name="probeCache"> Test the cache (a MISS and a HIT per cache type)</label>
           <label class="check-inline" title="Sends each chat model with guardrails a harmful-content request and expects HTTP 422 guardrail_violation_error. Counts against the model's rate limit and guardrail usage.">
-            <input type="checkbox" name="probeGuardrails"> Test guardrails (one harmful-content probe per model)</label>
+            <input type="checkbox" name="probeHarmfulContent"> Test harmful content (the guardrail; one probe per model)</label>
           <label class="check-inline" title="Sends each chat model with jailbreak detection a mild prompt-attack request and expects HTTP 422 jailbreak_violation_error. Counts against the model's rate limit and guardrail usage.">
             <input type="checkbox" name="probeJailbreak"> Test jailbreak detection (one prompt-attack probe per model)</label>
           <label class="check-inline" title="Sends each model one more request under each of its other names in the config: the deployment's name and its id, next to the modelName every probe uses. Each must be answered.">
@@ -558,7 +558,7 @@
             <button type="submit" id="play-send" class="cta"><span>Send</span><span class="cta-arrow" aria-hidden="true">›</span></button>
             <button type="button" id="play-again" disabled title="Send the last request again, e.g. to see a cache HIT">Send again</button>
             <button type="button" class="link" id="play-new" title="Replace the prompt with a new random question">New question</button>
-            <button type="button" class="link" id="play-guardrail" title="Fill in the doctor's harmful-content probe: a model with guardrails should refuse it with HTTP 422 guardrail_violation_error">Guardrail probe</button>
+            <button type="button" class="link" id="play-guardrail" title="Fill in the doctor's harmful-content probe: a model with guardrails should refuse it with HTTP 422 guardrail_violation_error">Harmful-content probe</button>
             <button type="button" class="link" id="play-jailbreak" title="Fill in the doctor's prompt-attack probe: a model with jailbreak detection should refuse it with HTTP 422 jailbreak_violation_error">Jailbreak probe</button>
             <button type="button" class="link" id="play-clear">Clear</button>
             <span id="play-msg" class="muted small"></span>
