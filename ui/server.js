@@ -64,8 +64,8 @@ const FLAGS = {
   skipInference: '--skip-inference',
   capellaApiKey: '--capella-api-key',
   probeCache: '--probe-cache',
-  probeGuardrails: '--probe-guardrails',
   probeJailbreak: '--probe-jailbreak',
+  probeHarmfulContent: '--probe-harmful-content',
   probeModelRefs: '--probe-model-refs',
   probeRateLimit: '--probe-rate-limit',
   probeBatch: '--probe-batch',
@@ -472,7 +472,7 @@ function doctorError(lines, what) {
   return new Error(said.length ? said.join(' ') : `${what} failed: ${lines.slice(-1)[0] || 'no output'}`);
 }
 
-// findGateways: the AI gateways of a tenant, found by the script with this machine's AWS
+// findGateways: the AI gateway instances of a tenant (what the config fetch needs), found by the script with this machine's AWS
 // credentials: in the given region, else in the script's default regions (us-east-1 and
 // us-east-2). Not in every region: that hangs for minutes when one cannot be reached.
 async function findGateways(body) {
@@ -508,7 +508,7 @@ function defaultFetchRegions() {
   return (process.env.AIGW_FETCH_REGIONS || 'us-east-1 us-east-2').split(/\s+/).filter(Boolean);
 }
 
-// findModels: the second way to find a tenant's gateways: its models, from the Capella
+// findModels: the first way to find a tenant's gateways: its models, from the Capella
 // control plane (AI Services, Models), with the gateway endpoint each region serves them
 // from. It needs a Capella sign-in: the login and password typed in the form, else CP_USER
 // and CP_PASSWORD from .env. The password goes to the script in its environment only.
@@ -518,11 +518,12 @@ async function findModels(body) {
   if (typedCp && !OPTIONS.cpUrl[1].test(typedCp)) throw new Error('invalid Control plane URL');
   const from = fromParts(body.from, body.tenantId);
   const cpUrl = typedCp || from.cpUrl;
-  if (!cpUrl) throw new Error('an organization id alone does not name the Capella environment: paste a Capella URL, or fill in Control plane URL');
+  // "skipped": Capella was not asked at all (nothing to ask it with), as opposed to a lookup that failed.
+  if (!cpUrl) throw Object.assign(new Error('an organization id alone does not name the Capella environment: paste a Capella URL, or fill in Control plane URL'), { skipped: true });
   const user = String(body.cpUser || '').trim() || envValue(env, '', 'CP_USER');
   const password = (typeof body.cpPassword === 'string' && body.cpPassword) || envValue(env, '', 'CP_PASSWORD');
   if (!user || !password) {
-    throw new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`);
+    throw Object.assign(new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`), { skipped: true });
   }
   if (!OPTIONS.cpUser[1].test(user)) throw new Error('the Capella login must be an email address');
   // The control plane's certificate is verified before the password is sent, unless the
@@ -550,6 +551,64 @@ async function findModels(body) {
   return { id: from.id, cpUrl, user, models, defaultRegions: defaultFetchRegions(), gateways: [...byKey.values()].sort((a, b) => a.region.localeCompare(b.region)) };
 }
 
+// findAll: what "Find gateways" does. The Capella control plane is asked first: it knows the
+// organization's models, the regions they are served in and the gateway endpoint of each.
+// AWS is then asked only for what the config fetch needs, the gateway instance, and only
+// in those regions (a Region the user typed wins). Without a Capella sign-in, or when that
+// lookup fails, AWS is searched as before and the answer says why Capella was not used. A
+// Capella answer is returned also when AWS cannot be asked: the models are still worth seeing.
+const FIND_MAX_REGIONS = 4;
+async function findAll(body) {
+  const typed = String(body.region || '').trim();
+  if (typed && !OPTIONS.region[1].test(typed)) throw new Error(`invalid region: ${typed}`);
+  const from = fromParts(body.from, body.tenantId); // a URL or id that names no organization is refused before any lookup
+  let capella = null;
+  const out = { id: from.id, cpUrl: from.cpUrl, user: '', models: [], endpoints: [], gateways: [], unsearched: [], searched: [], capellaError: '', capellaSkipped: false, awsError: '', awsClosed: false };
+  try {
+    capella = await findModels(body);
+    Object.assign(out, { cpUrl: capella.cpUrl, user: capella.user, models: capella.models, endpoints: capella.gateways });
+  } catch (err) {
+    out.capellaError = err.message;
+    out.capellaSkipped = err.skipped === true;
+  }
+  // Stage and Production give no AWS access: there Capella's answer is all there is, and
+  // the config is uploaded. AWS is not asked at all.
+  const closed = requestEnvironments({ ...body, cpUrl: out.cpUrl }).find((e) => !e.nodeAccess);
+  if (closed) {
+    out.awsError = `${closed.label} gives no AWS access, so the gateway instance was not looked up and the config cannot be fetched from there (ENV_${closed.id.toUpperCase()}_NODE_ACCESS=yes in .env changes that).`;
+    if (!capella) throw new Error(`${out.awsError} The Capella lookup gave nothing: ${out.capellaError}`);
+    out.awsClosed = true;
+    return out;
+  }
+  const named = capella ? [...new Set(capella.gateways.map((g) => g.region))].filter((r) => OPTIONS.region[1].test(r)) : [];
+  // Where AWS is asked: the typed region, else Capella's, else the script's default regions ('').
+  const regions = typed ? [typed] : named.length ? named.slice(0, FIND_MAX_REGIONS) : [''];
+  const answers = await Promise.all(regions.map((region) => findGateways({ from: body.from, tenantId: body.tenantId, region })
+    .catch((err) => ({ error: err.message, region }))));
+  const errors = [];
+  for (const a of answers) {
+    if (a.error) {
+      errors.push(regions.length > 1 ? `${a.region}: ${a.error}` : a.error);
+      continue;
+    }
+    out.gateways.push(...a.gateways);
+    out.unsearched.push(...a.unsearched);
+    out.searched.push(...a.searched.filter((r) => !out.searched.includes(r)));
+  }
+  if (named.length > FIND_MAX_REGIONS && !typed) errors.push(`only ${regions.join(', ')} were searched: type a Region for the others`);
+  out.awsError = errors.join(' ');
+  // Nothing from either side: the lookup failed, and both reasons are worth reading.
+  if (!capella && !out.gateways.length) {
+    throw new Error(out.capellaSkipped ? out.awsError : `${out.awsError} The Capella lookup did not help either: ${out.capellaError}`);
+  }
+  // The endpoint Capella gives for a gateway's region, when the region has one endpoint.
+  for (const g of out.gateways) {
+    const there = out.endpoints.filter((e) => e.region === g.region && e.url);
+    g.endpoint = there.length === 1 ? there[0].url : '';
+  }
+  return out;
+}
+
 // addFetchedSandbox: add a sandbox whose config the script fetches from AWS: from the
 // secret named in the gateway's user data, else from the gateway's live config file.
 async function addFetchedSandbox(body) {
@@ -557,6 +616,7 @@ async function addFetchedSandbox(body) {
   const region = String(body.gatewayRegion || '').trim();
   const instance = String(body.gatewayInstance || '').trim();
   if (!OPTIONS.region[1].test(region) || !/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error('find the gateways first and pick one');
+  needNodeAccess(body, 'fetching the config from AWS (upload the config instead)');
   const filled = { ...body, region, cpUrl: String(body.cpUrl || '').trim() || from.cpUrl };
   const { name, env } = newSandbox(filled); // name and values are checked before anything is fetched
   const dir = expandHome(env.AIGW_CONFIG_DIR || DEFAULT_CONFIG_DIR);
@@ -2439,17 +2499,9 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/models') {
+  if (req.method === 'POST' && url.pathname === '/api/find') {
     try {
-      return send(res, 200, await findModels(await readJson(req)));
-    } catch (err) {
-      return send(res, err.status || 400, { error: err.message });
-    }
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/gateways') {
-    try {
-      return send(res, 200, await findGateways(await readJson(req)));
+      return send(res, 200, await findAll(await readJson(req)));
     } catch (err) {
       return send(res, err.status || 400, { error: err.message });
     }

@@ -179,18 +179,43 @@ test('--probe-cache tests the cache and nothing else', async () => {
   assert.deepEqual(prompts.map((p) => p.type), ['none', 'standard', 'standard']);
 });
 
-test('--probe-guardrails sends the harmful-content probe and nothing else', async () => {
-  const out = await probeRun('--probe-guardrails');
+test('--probe-harmful-content sends the harmful-content probe and nothing else', async () => {
+  const out = await probeRun('--probe-harmful-content');
   assert.match(out, /PASS inference: chat-model the guardrail blocked the harmful-content probe \(HTTP 422 guardrail_violation_error\)/, out);
   assert.equal(prompts.length, 2);
-  assert.doesNotMatch(out, /prompt-attack probe|cache MISS/);
+  assert.doesNotMatch(out, /prompt-attack probe|cache MISS|deprecated/);
+});
+
+test('--probe-guardrails is still the prompt-attack probe, alone and without a note', async () => {
+  const out = await probeRun('--probe-guardrails');
+  assert.match(out, /PASS inference: chat-model jailbreak detection blocked the prompt-attack probe \(HTTP 422 jailbreak_violation_error\)/, out);
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(out, /harmful-content probe|cache MISS|deprecated/);
+});
+
+test('--probe-guardrails next to the new names prints a deprecation note and sends its probe once', async () => {
+  let out = await probeRun('--probe-guardrails', '--probe-jailbreak');
+  assert.match(out, /note: --probe-guardrails is deprecated: it is the older name of --probe-jailbreak/, out);
+  assert.match(out, /jailbreak detection blocked the prompt-attack probe/);
+  assert.equal(prompts.length, 2); // the plain probe and one prompt attack, not two
+  out = await probeRun('--probe-guardrails', '--probe-harmful-content');
+  assert.match(out, /note: --probe-guardrails is deprecated/, out);
+  assert.match(out, /jailbreak detection blocked the prompt-attack probe/);
+  assert.match(out, /the guardrail blocked the harmful-content probe/);
+  assert.equal(prompts.length, 3);
+  assert.match(out, /0 failed/);
+  // --probe-cache is its own opt-in: next to the old name there is nothing to deprecate.
+  out = await probeRun('--probe-guardrails', '--probe-cache');
+  assert.doesNotMatch(out, /deprecated/, out);
+  assert.match(out, /standard cache MISS -> HIT/);
+  assert.match(out, /prompt-attack probe/);
 });
 
 test('--probe-jailbreak sends the prompt-attack probe and nothing else', async () => {
   const out = await probeRun('--probe-jailbreak');
   assert.match(out, /PASS inference: chat-model jailbreak detection blocked the prompt-attack probe \(HTTP 422 jailbreak_violation_error\)/, out);
   assert.equal(prompts.length, 2);
-  assert.doesNotMatch(out, /harmful-content probe|cache MISS/);
+  assert.doesNotMatch(out, /harmful-content probe|cache MISS|deprecated/);
 });
 
 test('--probe-rate-limit reports the total sent, how many were refused and when', async () => {
