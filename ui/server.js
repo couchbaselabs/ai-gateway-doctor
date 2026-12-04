@@ -515,17 +515,17 @@ function defaultFetchRegions() {
 async function findModels(body) {
   const env = readEnv();
   const typedCp = String(body.cpUrl || '').trim().replace(/\/+$/, '');
-  if (typedCp && !OPTIONS.cpUrl[1].test(typedCp)) throw new Error('invalid Control plane URL');
+  // "skipped" errors: Capella was not asked at all, as opposed to a lookup that failed.
+  if (typedCp && !OPTIONS.cpUrl[1].test(typedCp)) throw Object.assign(new Error('the Control plane URL is not a usable https URL'), { skipped: true });
   const from = fromParts(body.from, body.tenantId);
   const cpUrl = typedCp || from.cpUrl;
-  // "skipped": Capella was not asked at all (nothing to ask it with), as opposed to a lookup that failed.
   if (!cpUrl) throw Object.assign(new Error('an organization id alone does not name the Capella environment: paste a Capella URL, or fill in Control plane URL'), { skipped: true });
   const user = String(body.cpUser || '').trim() || envValue(env, '', 'CP_USER');
   const password = (typeof body.cpPassword === 'string' && body.cpPassword) || envValue(env, '', 'CP_PASSWORD');
   if (!user || !password) {
     throw Object.assign(new Error(`the Capella lookup needs the Capella login and password: ${!user ? 'type the login (email)' : 'type the password'}, or set CP_USER and CP_PASSWORD in .env`), { skipped: true });
   }
-  if (!OPTIONS.cpUser[1].test(user)) throw new Error('the Capella login must be an email address');
+  if (!OPTIONS.cpUser[1].test(user)) throw Object.assign(new Error('the Capella login must be an email address'), { skipped: true });
   // The control plane's certificate is verified before the password is sent, unless the
   // form says this sandbox has an untrusted (private) certificate.
   const args = ['--list-models', '--check', '--cp-url', cpUrl, '--org-id', from.id, '--cp-user', user, ...(body.insecureTls === true ? ['--cp-insecure'] : [])];
@@ -573,7 +573,10 @@ async function findAll(body) {
   }
   // Stage and Production give no AWS access: there Capella's answer is all there is, and
   // the config is uploaded. AWS is not asked at all.
-  const closed = requestEnvironments({ ...body, cpUrl: out.cpUrl }).find((e) => !e.nodeAccess);
+  // Every hint of the environment counts: the tab (body.environment), the URL pasted, the
+  // control plane URL typed, and the one Capella answered for.
+  const typedCp = String(body.cpUrl || '').trim();
+  const closed = [typedCp, out.cpUrl].flatMap((cpUrl) => requestEnvironments({ ...body, cpUrl })).find((e) => !e.nodeAccess);
   if (closed) {
     out.awsError = `${closed.label} gives no AWS access, so the gateway instance was not looked up and the config cannot be fetched from there (ENV_${closed.id.toUpperCase()}_NODE_ACCESS=yes in .env changes that).`;
     if (!capella) throw new Error(`${out.awsError} The Capella lookup gave nothing: ${out.capellaError}`);
@@ -591,12 +594,16 @@ async function findAll(body) {
       errors.push(regions.length > 1 ? `${a.region}: ${a.error}` : a.error);
       continue;
     }
-    out.gateways.push(...a.gateways);
-    out.unsearched.push(...a.unsearched);
-    out.searched.push(...a.searched.filter((r) => !out.searched.includes(r)));
+    out.gateways.push(...(a.gateways || []));
+    out.unsearched.push(...(a.unsearched || []));
+    out.searched.push(...(a.searched || []).filter((r) => !out.searched.includes(r)));
   }
   if (named.length > FIND_MAX_REGIONS && !typed) errors.push(`only ${regions.join(', ')} were searched: type a Region for the others`);
   out.awsError = errors.join(' ');
+  // AWS answered and has no gateway for this organization: said in words, never an empty error.
+  if (!out.gateways.length && !out.awsError) {
+    out.awsError = `no AI gateway of this organization was found in ${out.searched.join(' and ') || regions.filter(Boolean).join(' and ') || defaultFetchRegions().join(' and ')}: type the Region of the gateway and search again.`;
+  }
   // Nothing from either side: the lookup failed, and both reasons are worth reading.
   if (!capella && !out.gateways.length) {
     throw new Error(out.capellaSkipped ? out.awsError : `${out.awsError} The Capella lookup did not help either: ${out.capellaError}`);
@@ -616,8 +623,8 @@ async function addFetchedSandbox(body) {
   const region = String(body.gatewayRegion || '').trim();
   const instance = String(body.gatewayInstance || '').trim();
   if (!OPTIONS.region[1].test(region) || !/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error('find the gateways first and pick one');
-  needNodeAccess(body, 'fetching the config from AWS (upload the config instead)');
   const filled = { ...body, region, cpUrl: String(body.cpUrl || '').trim() || from.cpUrl };
+  needNodeAccess(filled, 'fetching the config from AWS (upload the config instead)');
   const { name, env } = newSandbox(filled); // name and values are checked before anything is fetched
   const dir = expandHome(env.AIGW_CONFIG_DIR || DEFAULT_CONFIG_DIR);
   if (fs.existsSync(path.join(dir, `${name}.config.json`))) throw Object.assign(new Error(`${name}.config.json already exists in ${dir}`), { status: 409 });
@@ -2027,6 +2034,9 @@ function rateSummary(rows, { clients, window: window_, per, rpm, limitsOff = fal
   const noLimit = limitsOff
     ? 'features.deploymentRateLimit is false in the config, so the gateway is not expected to enforce the model\'s limit: type a limit to compare with one anyway'
     : 'no limit is known for this model, so this does not show whether one is enforced: give the limit (requests per minute)';
+  // How far the refusals may be from the rule's band and still agree with it (the script's rule):
+  // a quarter of the band's top, at least 2.
+  const tol = Math.max(2, Math.floor((hi + 3) / 4));
   let verdict = 'warn'; let message; let hint = '';
   if (limited > 0 && good < limited) {
     message = `${limited} of ${total} requests were refused, but ${limited - good} of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header`;
@@ -2041,6 +2051,10 @@ function rateSummary(rows, { clients, window: window_, per, rpm, limitsOff = fal
       ? `${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s), with no limit to compare this with`
       : `no request was refused: ${what} and all were answered, with no limit to compare this with`;
     hint = noLimit;
+  } else if (limited > 0 && hi > 0 && (limited > hi + tol || limited < lo - tol)) {
+    // Refusals were expected, but far more or far fewer than the limit's rule gives.
+    message = `the rate limit refused ${limited} of ${total} requests, where its rule gives ${lo} to ${hi} (${limited > hi ? 'more than the rule gives: the limit is enforced lower than configured' : 'fewer than the rule gives: the limit is enforced higher than configured'}): ${what}; ${rule} (${firstText})`;
+    hint = 'more refusals: the gateway runs on several nodes that each hold a share of the limit, or other clients used the deployment during the test; fewer: the deployed config has a higher limit than the one shown here. Send again after a minute';
   } else if (limited > 0 && hi > 0) {
     verdict = 'pass';
     message = `rate limit enforced: ${what}, ${ok} answered and ${limited} got 429 deployment_rate_limit_exceeded (${firstText}; Retry-After ${retryAfter}s); ${rule}, which gives about ${expected} refusal(s) for this traffic (${lo} to ${hi})`;

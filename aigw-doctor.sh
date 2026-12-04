@@ -371,9 +371,15 @@ while [[ $# -gt 0 ]]; do
 	--probe-model-refs) PROBE_MODEL_REFS=true ;;
 	--probe-rate-limit) PROBE_RATE_LIMIT=true ;;
 	--burst-max) BURST_MAX="$2"; shift ;;
-	--rate-clients) RATE_CLIENTS="$2" PROBE_RATE_LIMIT=true; shift ;;
-	--rate-requests) RATE_REQUESTS="$2" RATE_EXTRA="--rate-requests"; shift ;;
-	--rate-window) RATE_WINDOW="$2" RATE_EXTRA="--rate-window"; shift ;;
+	--rate-clients | --rate-requests | --rate-window)
+		[[ $# -ge 2 ]] || { echo "error: $1 needs a value" >&2; exit 1; } # die() is defined after the options are read
+		case "$1" in
+		--rate-clients) RATE_CLIENTS="$2" PROBE_RATE_LIMIT=true ;;
+		--rate-requests) RATE_REQUESTS="$2" RATE_EXTRA="${RATE_EXTRA:+$RATE_EXTRA and }--rate-requests" ;;
+		*) RATE_WINDOW="$2" RATE_EXTRA="${RATE_EXTRA:+$RATE_EXTRA and }--rate-window" ;;
+		esac
+		shift
+		;;
 	--probe-batch) PROBE_BATCH=true ;;
 	--batch-timeout) BATCH_TIMEOUT="$2"; shift ;;
 	--size) NEW_SIZE="$2"; shift ;;
@@ -469,7 +475,7 @@ CP_AUTH=false
 ! $INFRA && [[ "$MODE" == fix ]] && die "--inference-only has nothing to fix; use --check"
 [[ "$BURST_MAX" =~ ^[0-9]+$ && "$BURST_MAX" -ge 2 ]] || die "--burst-max must be a number of requests, 2 or more"
 [[ -z "$RATE_CLIENTS" ]] || [[ "$RATE_CLIENTS" =~ ^[1-9][0-9]{0,2}$ && "$RATE_CLIENTS" -le 200 ]] || die "--rate-clients must be a number of clients, 1 to 200"
-[[ -z "$RATE_EXTRA" || -n "$RATE_CLIENTS" ]] || die "$RATE_EXTRA belongs to the clients test: add --rate-clients N (without it the rate limit test sends one burst)"
+[[ -z "$RATE_EXTRA" || -n "$RATE_CLIENTS" ]] || die "$RATE_EXTRA belong(s) to the clients test: add --rate-clients N (without it the rate limit test sends one burst)"
 [[ "$RATE_REQUESTS" =~ ^(1|2|mix)$ ]] || die "--rate-requests must be 1, 2 or mix"
 [[ "$RATE_WINDOW" =~ ^(0|[1-9][0-9]{0,2})$ && "$RATE_WINDOW" -le 120 ]] || die "--rate-window must be a number of seconds, 0 to 120"
 [[ "$BATCH_TIMEOUT" =~ ^[0-9]+$ && "$BATCH_TIMEOUT" -ge 10 ]] || die "--batch-timeout must be a number of seconds, 10 or more"
@@ -2941,8 +2947,11 @@ probe_refs() {
 		if [[ "$value" == - || -z "$value" ]]; then
 			info "$model has no \"$label\" in the config; not tested"
 			continue
-		elif [[ "$value" == "$model" ]] || { [[ "$label" == id ]] && [[ "$value" == "$3" ]]; }; then
-			info "$model: its \"$label\" is the same value as one already tested"
+		elif [[ "$value" == "$model" ]]; then
+			info "$model: its \"$label\" is the same value as its modelName, which the plain probe already sent"
+			continue
+		elif [[ "$label" == id && "$value" == "$3" ]]; then
+			info "$model: its \"id\" is the same value as its \"name\", which was just sent"
 			continue
 		fi
 		if [[ "$kind" == *embedding* ]]; then
@@ -2992,6 +3001,12 @@ probe_clients() {
 	[[ "$RATE_REQUESTS" == 1 ]] || total=$((clients * 2))
 	if ((total > BURST_MAX)); then
 		skip "inference: $model rate-limit clients not started: $clients clients with $each can send $total requests, over --burst-max $BURST_MAX"
+		return 0
+	fi
+	# The verdict replays the measured send times, so it needs a clock finer than a second:
+	# bash 5 has one, older bash borrows perl's.
+	if [[ -z "${EPOCHREALTIME:-}" ]] && ! perl -MTime::HiRes -e 1 2>/dev/null; then
+		skip "inference: $model rate-limit clients not started: no sub-second clock here (needs bash 5 or perl with Time::HiRes), so the send times could not be compared with the limit; the burst test (without --rate-clients) does not need one"
 		return 0
 	fi
 	total=0
@@ -3098,6 +3113,10 @@ probe_clients() {
 		fail "token usage: $model: $unmetered of the $ok answered request(s) of the clients test carried no prompt token usage (a separate check from the rate limit result below)"
 		hint "the gateway counts tokens, spend and the usage shown in Capella from this, so those requests are served but metered as 0 (as in AV-153389)"
 	fi
+	# How far the refusals may be from the rule's band and still agree with it: the bucket is
+	# rarely exactly full and requests race, so a quarter of the band's top, at least 2.
+	local tol=$(((hi + 3) / 4))
+	((tol < 2)) && tol=2
 	local what="$clients clients sent $total requests over ${window}s ($each)" rule="the limit of $rpm requests/min allows $burst at once, then $refill a second"
 	if ((limited > 0 && good < limited)); then
 		warn "inference: $model: $limited of $total requests were refused, but $((limited - good)) of those were not HTTP 429 deployment_rate_limit_exceeded with a numeric Retry-After header"
@@ -3107,6 +3126,11 @@ probe_clients() {
 		# so the comparison with the rule does not hold.
 		warn "inference: $model rate-limit clients test was inconclusive: of $total requests $ok were answered and $limited refused, but others failed ($other)"
 		hint "fix what makes those requests fail first (--verbose lists every request; see the gateway log), then run the test again"
+	elif ((limited > 0 && hi > 0 && (limited > hi + tol || limited < lo - tol))); then
+		# Refusals were expected, but far more or far fewer than the limit's rule gives.
+		if ((limited > hi)); then band="more than the rule gives: the limit is enforced lower than configured"; else band="fewer than the rule gives: the limit is enforced higher than configured"; fi
+		warn "inference: $model rate limit refused $limited of $total requests, where its rule gives $lo to $hi ($band): $what; $rule (first 429 after ${first_at}s: request $first_n, from client $first_client)"
+		hint "more refusals: the gateway runs on several nodes that each hold a share of the limit, or other clients used the deployment during the test; fewer: the deployed config has a higher limit than this file. Re-run with only this test ticked; --verbose lists every request"
 	elif ((limited > 0 && hi > 0)); then
 		pass "inference: $model rate limit enforced: $what, $ok answered and $limited got 429 deployment_rate_limit_exceeded (first 429 after ${first_at}s: request $first_n of $total, from client $first_client; Retry-After ${ra}s); $rule, which gives about $expected refusal(s) for this traffic ($lo to $hi)"
 	elif ((limited > 0)); then
@@ -3829,11 +3853,6 @@ step_inference() {
 	else
 		info "gateway $AIGW_URL; each model gets one probe (the cache, jailbreak and harmful-content tests are opt-in: --probe-cache, --probe-jailbreak, --probe-harmful-content)"
 	fi
-	# The older name still works and does what it always did; next to the new names it is
-	# only worth a note, so nobody takes it for the guardrail's harmful-content test.
-	if $OLD_GUARDRAILS_FLAG && $NEW_SAFETY_FLAG; then
-		note "note: --probe-guardrails is deprecated: it is the older name of --probe-jailbreak and sends the same prompt-attack probe (once, also when both are given). Use --probe-jailbreak; the guardrail's harmful-content test is --probe-harmful-content."
-	fi
 	while IFS=$'\t' read -r model kind std sem threshold dims rpm jb guard ref batch safety mname; do
 		[[ -n "$model" ]] || continue
 		rc=0
@@ -4136,6 +4155,12 @@ if [[ -n "$BUILD_URL" ]]; then
 	! $BUILD_INSTALLED || note "Next: run the checks against the new build with --check"
 	[[ -z "$RUN_LOG" ]] || note "Full log: $RUN_LOG"
 	exit "$FAILED"
+fi
+# The older name still works and does what it always did; next to the new names it is only
+# worth a note, so nobody takes it for the guardrail's harmful-content test. Said before the
+# checks start, so it is seen also when the model probes are skipped or the gateway is down.
+if $OLD_GUARDRAILS_FLAG && $NEW_SAFETY_FLAG; then
+	note "note: --probe-guardrails is deprecated: it is the older name of --probe-jailbreak and sends the same prompt-attack probe (once, also when both are given). Use --probe-jailbreak; the guardrail's harmful-content test is --probe-harmful-content."
 fi
 step_config
 if $INFRA; then

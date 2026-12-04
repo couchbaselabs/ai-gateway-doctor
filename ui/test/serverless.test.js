@@ -217,6 +217,12 @@ test('--probe-guardrails next to the new names prints a deprecation note and sen
   assert.match(out, /the guardrail blocked the harmful-content probe/);
   assert.equal(prompts.length, 3);
   assert.match(out, /0 failed/);
+  // The note does not depend on the model probes: it is printed when they are skipped too.
+  // (here the gateway cannot be reached, so no model is probed)
+  prompts = [];
+  out = await doctor(['--check', '--inference-only', '-c', safetyConfig(), '--aigw-url', 'http://127.0.0.1:9', '--probe-guardrails', '--probe-harmful-content']);
+  assert.match(out, /note: --probe-guardrails is deprecated/, out);
+  assert.equal(prompts.length, 0);
   // --probe-cache is its own opt-in: next to the old name there is nothing to deprecate.
   out = await probeRun('--probe-guardrails', '--probe-cache');
   assert.doesNotMatch(out, /deprecated/, out);
@@ -307,7 +313,7 @@ test('--probe-model-refs sends each model by its name and its id, and reports th
   const out = await doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, '--probe-model-refs', '--verbose']);
   assert.match(out, /PASS inference: model-a answers when asked by its name, "model": "my deployment"/, out);
   assert.match(out, /PASS inference: model-a answers when asked by its id, "model": "good-id"/);
-  assert.match(out, /model-b: its "name" is the same value as one already tested/);
+  assert.match(out, /model-b: its "name" is the same value as its modelName, which the plain probe already sent/);
   assert.match(out, /FAIL inference: model-b does not answer when asked by its id, "model": "missing-id": HTTP 404: no such model/);
   assert.equal(prompts.length, 4); // model-a: modelName, name, id; model-b: modelName (its id got a 404 before the prompt is noted)
 });
@@ -360,7 +366,38 @@ test('traffic at the edge of the limit is not a false alarm, and failed requests
 test('--rate-requests and --rate-window need --rate-clients', async () => {
   for (const args of [['--probe-rate-limit', '--rate-window', '0'], ['--probe-rate-limit', '--rate-requests', '2']]) {
     const out = await clientsRun(...args);
-    assert.match(out, /--rate-(window|requests) belongs to the clients test: add --rate-clients N/, out);
+    assert.match(out, /--rate-(window|requests) belong\(s\) to the clients test: add --rate-clients N/, out);
     assert.equal(bucket.got, 0);
   }
+  // Both are named when both are given, and an option without its value says so.
+  assert.match(await clientsRun('--probe-rate-limit', '--rate-requests', '2', '--rate-window', '0'), /--rate-requests and --rate-window belong\(s\) to the clients test/);
+  for (const option of ['--rate-clients', '--rate-requests', '--rate-window']) {
+    // The option is the last word on the command line (doctor() would add --no-log after it).
+    const out = await new Promise((resolve) => {
+      execFile('/bin/bash', [DOCTOR, '--no-log', '--check', option], (err, stdout, stderr) => resolve(`${stdout}${stderr}`));
+    });
+    assert.match(out, new RegExp(`error: ${option} needs a value`), out);
+  }
+  assert.equal(bucket.got, 0);
+});
+
+// A gateway that enforces another limit than the config names: the mock holds 60 a minute.
+function otherLimitRun(rpm, ...args) {
+  const config = path.join(dir, `limit-${rpm}.config.json`);
+  fs.writeFileSync(config, JSON.stringify({
+    modelConfig: { models: [{ id: 'hhhh', modelName: 'bucket-model', kind: 'text-generation', rateLimit: { requestsPerMinute: rpm } }] },
+  }));
+  bucket = { tokens: 10, at: Date.now() / 1000, got: 0 };
+  return doctor(['--check', '--inference-only', '-c', config, '--aigw-url', gwUrl, ...args]);
+}
+
+test('refusals far from what the limit gives are a WARN, not a PASS: too many and too few', async () => {
+  // Config: 120 a minute (20 at once). The gateway holds 10, so it refuses about 30 of 40 where the rule gives about 20.
+  let out = await otherLimitRun(120, '--rate-clients', '40', '--rate-requests', '1', '--rate-window', '0');
+  assert.match(out, /WARN inference: bucket-model rate limit refused \d+ of 40 requests, where its rule gives \d+ to \d+ \(more than the rule gives: the limit is enforced lower than configured\)/, out);
+  assert.doesNotMatch(out, /PASS inference: bucket-model rate limit enforced/);
+  // Config: 6 a minute (1 at once). The gateway answers 10 of 20 where the rule answers 1 or 2.
+  out = await otherLimitRun(6, '--rate-clients', '20', '--rate-requests', '1', '--rate-window', '0');
+  assert.match(out, /WARN inference: bucket-model rate limit refused \d+ of 20 requests, where its rule gives \d+ to \d+ \(fewer than the rule gives: the limit is enforced higher than configured\)/, out);
+  assert.doesNotMatch(out, /PASS inference: bucket-model rate limit enforced/);
 });

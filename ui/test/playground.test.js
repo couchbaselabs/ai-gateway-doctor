@@ -131,6 +131,14 @@ test('rate limit test over the limit: totals, the first 429 and the expected ref
   assert.deepEqual([refusedRow.code, refusedRow.retryAfter], ['deployment_rate_limit_exceeded', '1']);
 });
 
+test('refusals far from what the typed limit gives are a warning, not a pass', async () => {
+  // The mock holds 60 a minute (10 at once); against a typed limit of 240 (40 at once) it refuses far too many.
+  const r = await post('/api/playground/rate', custom({ rateClients: 60, rateRequests: '1', rateWindow: 0, rateLimit: '240' }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.rate.verdict, 'warn', r.data.rate.message);
+  assert.match(r.data.rate.message, /^the rate limit refused \d+ of 60 requests, where its rule gives \d+ to \d+ \(more than the rule gives: the limit is enforced lower than configured\)/);
+});
+
 test('the clients share one API key and each has a connection of its own', async () => {
   const r = await post('/api/playground/rate', sandbox({ requestType: 'ratelimit', rateClients: 4, rateRequests: '2', rateWindow: 5 }));
   assert.equal(r.status, 200, JSON.stringify(r.data));

@@ -1324,7 +1324,7 @@ async function findGateways() {
     return null;
   }
   // What Capella said: the models, by region and gateway endpoint.
-  const fromCapella = !data.capellaError;
+  const fromCapella = !data.capellaError && !data.capellaSkipped && Array.isArray(data.models) && Array.isArray(data.endpoints);
   box.hidden = !fromCapella;
   if (fromCapella) {
     box.replaceChildren(
@@ -1351,12 +1351,12 @@ async function findGateways() {
   const where = (data.searched || []).join(' and ') || region || 'the default regions';
   msg.textContent = [
     fromCapella ? '' : data.capellaSkipped
-      ? `Capella was not asked (${data.capellaError}): searched AWS only.`
-      : `Capella gave no gateways (${data.capellaError}): searched AWS only.`,
+      ? `Capella was not asked (${data.capellaError || 'no Capella sign-in'}): searched AWS only.`
+      : `The Capella lookup failed (${data.capellaError}): searched AWS only.`,
     n === 1 ? `Found one AI gateway in AWS (${where}).` : n ? `Found ${n} AI gateways in AWS (${where}): pick the one for this sandbox.` : '',
     n && !region && !fromCapella ? 'For another region, type it in Region and search again.' : '',
     !n && data.awsClosed ? `${data.awsError} Use "Upload config.json" for the config.` : '',
-    !n && !data.awsClosed ? `AWS did not give the gateway instance, which the config fetch needs: ${data.awsError || 'none found'} Use "Upload config.json" instead, or fix the AWS access and search again.` : '',
+    !n && !data.awsClosed ? `AWS did not give the gateway instance, which the config fetch needs: ${data.awsError || 'none found.'} Use "Upload config.json" instead, or fix the AWS access and search again.` : '',
     n && data.awsError ? `Not everything could be searched: ${data.awsError}` : '',
     missed ? `Could not search ${missed}, so the list may be incomplete.` : '',
   ].filter(Boolean).join(' ');
@@ -1412,7 +1412,11 @@ addForm.addEventListener('submit', async (e) => {
     // with several the user picks first.
     if (foundFor !== lookupKey() || !foundGateways.length) {
       const list = await findGateways();
-      if (!list) return;
+      if (!list) {
+        // The lookup said why there is no gateway to fetch from: repeated here, next to the button pressed.
+        $('add-error').textContent = $('add-find-msg').textContent;
+        return;
+      }
       if (list.length > 1) {
         $('add-error').textContent = 'pick the AI gateway for this sandbox, then press Add again';
         return;
@@ -1545,6 +1549,7 @@ const PROBES = ['probeCache', 'probeHarmfulContent', 'probeJailbreak', 'probeMod
 // v3: the harmful-content choice was saved as probeGuardrails in v2, a name that means the
 // jailbreak probe on the command line, so choices saved before are not reused.
 const PROBES_KEY = 'aigw-doctor-probes-v3';
+for (const old of ['aigw-doctor-probes', 'aigw-doctor-probes-v2']) localStorage.removeItem(old);
 
 // storedMap: a JSON object from localStorage as a map without a prototype, so a sandbox
 // named "constructor" or "toString" is looked up like any other key.
@@ -1744,7 +1749,7 @@ function formBody() {
   const models = scope !== 'infra';
   const body = { sandbox: selected === CUSTOM ? '' : selected, environment: selectedEnv, mode: radio('mode'), keySource: key };
   for (const f of TEXT_FIELDS) body[f] = v(f);
-  return Object.assign(body, {
+  Object.assign(body, {
     inferenceOnly: scope === 'inference',
     skipInference: scope === 'infra',
     createApiKey: models && key === 'create',
@@ -1763,6 +1768,10 @@ function formBody() {
     probeRateLimit: models && form.elements.probeRateLimit.checked,
     probeBatch: models && form.elements.probeBatch.checked,
   });
+  // The traffic choices belong to the clients pattern of the rate limit test: without the test
+  // ticked, or with "one burst", none of them is sent (a hidden select keeps its old value).
+  if (!(body.probeRateLimit && body.rateClients)) for (const f of ['rateClients', 'rateRequests', 'rateWindow']) body[f] = '';
+  return body;
 }
 
 form.addEventListener('change', (e) => {

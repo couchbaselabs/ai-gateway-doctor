@@ -16,7 +16,7 @@ const PORT = Number(process.env.TEST_PORT || 4599);
 const ORG = '11111111-2222-4333-8444-555555555555';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aigw-find-test-'));
 const awsLog = path.join(dir, 'aws.log');
-const awsMode = path.join(dir, 'aws.mode'); // "ok", or "nocreds": the stub's sign-in check fails
+const awsMode = path.join(dir, 'aws.mode'); // "ok"; "nocreds": the stub's sign-in check fails; "none": no gateway anywhere
 let server;
 let base;
 let cp;
@@ -45,6 +45,9 @@ case "$1 $2" in
     echo "arn:aws:iam::000000000000:user/tester" ;;
   "ec2 describe-instances")
     echo "$region" >> '${awsLog}'
+    [ "$(cat '${awsMode}' 2>/dev/null)" = "none" ] && exit 0
+    only=$(cat "$(dirname "$0")/aws.only" 2>/dev/null)
+    [ -n "$only" ] && [ "$only" != "$region" ] && exit 0
     printf 'i-0123456789abcdef0\\tcapella-ai-gateway-%s\\tgw.%s.example.test\\t10.0.0.5\\tt3.large\\t2026-01-01T00:00:00+00:00\\n' "$region" "$region" ;;
   *) exit 1 ;;
 esac
@@ -63,7 +66,8 @@ esac
   cpUrl = `https://127.0.0.1:${cp.address().port}/v2/organizations/${ORG}`;
 
   const envFile = path.join(dir, '.env');
-  fs.writeFileSync(envFile, `AIGW_CONFIG_DIR=${path.join(dir, 'configs')}\n`);
+  // Stage has a console URL, so a control plane URL on its host is known to be Stage.
+  fs.writeFileSync(envFile, `AIGW_CONFIG_DIR=${path.join(dir, 'configs')}\nENV_STAGE_UI_URL=https://ui.stage.example.test/\n`);
   const env = { ...process.env, NO_OPEN: '1', PORT: String(PORT + 6), ENV_FILE: envFile, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
     UI_HISTORY_DIR: path.join(dir, 'history'), AIGW_DOCTOR_KEYS_DIR: path.join(dir, 'keys') };
   for (const k of ['CP_USER', 'CP_PASSWORD', 'CP_JWT', 'AIGW_FETCH_REGIONS', 'AWS_PROFILE']) delete env[k];
@@ -176,6 +180,51 @@ test('Stage and Production give no AWS access: Capella alone answers and AWS is 
   assert.equal(resp.status, 400);
   assert.match((await resp.json()).error, /Stage gives no access to its nodes/);
   assert.deepEqual(fs.existsSync(awsLog), false);
+});
+
+test('Stage is recognised by a typed control plane URL too, on the Sandbox tab and without a sign-in', async () => {
+  const r = await find({ environment: 'sandbox', cpUrl: `https://api.stage.example.test/v2/organizations/${ORG}` });
+  assert.equal(r.status, 400);
+  assert.match(r.data.error, /Stage gives no AWS access/);
+  assert.deepEqual(r.searched, []);
+  // The config fetch reads the environment from the pasted URL as well.
+  const resp = await fetch(`${base}/api/sandboxes`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'stage-gw2', from: `https://ui.stage.example.test/?oid=${ORG}`, gatewayRegion: 'us-east-1', gatewayInstance: 'i-0123456789abcdef0' }) });
+  assert.equal(resp.status, 400);
+  assert.match((await resp.json()).error, /Stage gives no access to its nodes/);
+});
+
+test('AWS answers but has no gateway: the reason is said in words, with and without Capella', async () => {
+  // No sign-in and nothing in AWS: an error with text, never an empty one.
+  let r = await find({}, { mode: 'none' });
+  assert.equal(r.status, 400);
+  assert.match(r.data.error, /no running .* instance is tagged|no AI gateway/);
+  assert.deepEqual(r.searched, ['us-east-1', 'us-east-2']);
+  // Capella answered: its models are returned, and the AWS reason names what was searched.
+  r = await find(signIn(), { mode: 'none' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.models.length, 1);
+  assert.deepEqual(r.data.gateways, []);
+  assert.match(r.data.awsError, /no running .* instance is tagged|no AI gateway/);
+  assert.match(r.data.awsError, /eu-west-1/);
+});
+
+test('one of two regions without a gateway: the other is returned and the miss is reported', async () => {
+  // The stub has a gateway only where the mode file says so: here AWS is asked twice and one answer is empty.
+  fs.writeFileSync(path.join(dir, 'bin', 'aws.only'), 'eu-west-1');
+  const r = await find(signIn(), { list: [model('m1', 'one', 'eu-west-1', 'https://a.example.test'), model('m2', 'two', 'ap-south-1', 'https://b.example.test')] });
+  fs.rmSync(path.join(dir, 'bin', 'aws.only'));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.gateways.map((g) => g.region), ['eu-west-1']);
+  assert.match(r.data.awsError, /ap-south-1: /);
+});
+
+test('a sign-in that cannot be used (not an email) counts as Capella not asked', async () => {
+  const r = await find({ ...signIn(), cpUser: 'not-an-email' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.capellaSkipped, true);
+  assert.match(r.data.capellaError, /must be an email address/);
+  assert.deepEqual(r.searched, ['us-east-1', 'us-east-2']);
 });
 
 test('nothing from Capella and nothing from AWS is an error that gives both reasons', async () => {
