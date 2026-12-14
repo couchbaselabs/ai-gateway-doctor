@@ -370,6 +370,7 @@ const ADD_FIELDS = {
   cpUrl: ['CP_URL', OPTIONS.cpUrl[1]],
   cpUser: ['CP_USER', OPTIONS.cpUser[1]],
   aigwUrl: ['AIGW_URL', OPTIONS.aigwUrl[1]],
+  aigwInstance: ['AIGW_INSTANCE', OPTIONS.aigwInstance[1]],
   models: ['MODELS', OPTIONS.models[1]],
 };
 
@@ -623,7 +624,10 @@ async function addFetchedSandbox(body) {
   const region = String(body.gatewayRegion || '').trim();
   const instance = String(body.gatewayInstance || '').trim();
   if (!OPTIONS.region[1].test(region) || !/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error('find the gateways first and pick one');
-  const filled = { ...body, region, cpUrl: String(body.cpUrl || '').trim() || from.cpUrl };
+  // What the lookup found is saved with the gateway: the instance picked, and the endpoint
+  // Capella gave for its region (one that is not a plain URL is left out, not refused).
+  const endpoint = String(body.aigwUrl || '').trim();
+  const filled = { ...body, region, cpUrl: String(body.cpUrl || '').trim() || from.cpUrl, aigwInstance: instance, aigwUrl: OPTIONS.aigwUrl[1].test(endpoint) ? endpoint : '' };
   needNodeAccess(filled, 'fetching the config from AWS (upload the config instead)');
   const { name, env } = newSandbox(filled); // name and values are checked before anything is fetched
   const dir = expandHome(env.AIGW_CONFIG_DIR || DEFAULT_CONFIG_DIR);
@@ -641,6 +645,92 @@ async function addFetchedSandbox(body) {
     const cpUrl = filled.cpUrl || (OPTIONS.cpUrl[1].test(found) ? found : '');
     const added = addSandbox({ ...filled, cpUrl, tenantId: String(body.tenantId || '').trim() || tenant }, true);
     return { ...added, source: (lines.find((l) => /^PASS config:/.test(l)) || '').replace(/^PASS config:\s*/, '') };
+  } finally {
+    adding.delete(key);
+  }
+}
+
+// refreshConfig: fetch a listed gateway's config again (the Config tab's Refresh), and save
+// what the fetch learns: the gateway instance, and the gateway endpoint Capella gives for
+// its region. The script searches for the instance afresh, so a node the Auto Scaling group
+// replaced is found again; it keeps the earlier config as <file>.prev. Capella is asked
+// only when there is a login and password (typed, else from .env): without one the config
+// and instance are still refreshed and the answer says why the URL was left alone.
+async function refreshConfig(body) {
+  const name = String(body.sandbox || '');
+  const env = readEnv();
+  const sb = SANDBOX_NAME.test(name) ? sandboxList(env).find((s) => s.name === name) : null;
+  if (!sb) throw Object.assign(new Error(`no gateway named ${name || '(none)'}: only a listed gateway can be refreshed`), { status: 404 });
+  const v = sb.values;
+  needNodeAccess({ sandbox: name, cpUrl: v.cpUrl }, 'fetching the config from AWS (download it from Fleet Manager and replace the file instead)');
+  const tenant = v.tenantId || v.orgId || ((v.cpUrl || '').match(/\/organizations\/([0-9a-fA-F-]+)/) || [])[1] || '';
+  if (!OPTIONS.tenantId[1].test(tenant)) throw new Error('the gateway is found by its tenant id: fill in Tenant (org) id and Save to .env, then refresh');
+  if (v.region && !OPTIONS.region[1].test(v.region)) throw new Error(`invalid region in .env: ${v.region}`);
+  // Where the config goes: the gateway's own file, which the script names <name>.config.json.
+  const own = v.config ? path.resolve(expandHome(v.config)) : '';
+  if (own && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.config\.json$/.test(path.basename(own))) {
+    throw new Error(`only a config file named <name>.config.json can be refreshed, not ${own}`);
+  }
+  const dir = own ? path.dirname(own) : path.resolve(expandHome(env.AIGW_CONFIG_DIR || DEFAULT_CONFIG_DIR));
+  const stem = own ? path.basename(own).slice(0, -'.config.json'.length) : name;
+  const file = path.join(dir, `${stem}.config.json`);
+  const key = name.toLowerCase();
+  if (adding.has(key)) throw Object.assign(new Error(`${name} is being added or refreshed right now`), { status: 409 });
+  adding.add(key);
+  try {
+    const fetchArgs = (instance) => ['--from', tenant, ...(v.region ? ['--region', v.region] : []), ...(instance ? ['--aigw-instance', instance] : []),
+      '--check', '--fetch-only', '--name', stem, '--config-dir', dir];
+    let run = await doctor(fetchArgs(''));
+    // Several gateways carry the tenant's tag: the one saved for this gateway is the one meant.
+    const several = run.lines.some((l) => /gateways are tagged/.test(l));
+    if (!run.ok && several && OPTIONS.aigwInstance[1].test(v.aigwInstance || '') && v.region) run = await doctor(fetchArgs(v.aigwInstance));
+    else if (!run.ok && several) throw new Error('several AI gateways carry this tenant id: fill in Gateway instance id and Region, Save to .env, then refresh');
+    if (!run.ok) throw doctorError(run.lines, 'fetching the config');
+    const gw = run.lines.map((l) => l.match(/^PASS gateway: (i-[0-9a-f]{8,17})(?: \(\S+\))? in ([a-z0-9-]+)/)).find(Boolean) || [];
+    const instance = gw[1] || '';
+    const region = v.region || (OPTIONS.region[1].test(gw[2] || '') ? gw[2] : '');
+    const saidConfig = run.lines.find((l) => /^PASS config:/.test(l)) || '';
+
+    const notes = [];
+    let url = '';
+    const user = String(body.cpUser || '').trim() || v.cpUser || '';
+    const password = (typeof body.cpPassword === 'string' && body.cpPassword) || envValue(env, name, 'CP_PASSWORD');
+    if (!v.cpUrl || !user || !password) {
+      notes.push(`The gateway URL was not looked up: Capella needs ${!v.cpUrl ? 'the Control plane URL' : !user ? 'the Capella login' : 'the Capella password (type it in the form, or save it to .env)'}.`);
+    } else {
+      try {
+        const orgId = v.orgId || (v.cpUrl.match(/\/organizations\/([0-9a-fA-F-]+)/) || [])[1] || tenant;
+        // As for a Capella key: a sandbox control plane has a private certificate.
+        const cp = await cpTarget({ cpUrl: v.cpUrl, orgId, cpUser: user, cpPassword: password, verifyTls: false });
+        // Serverless (Bedrock) models are in a listing of their own.
+        const rows = (await Promise.all(['languagemodels', 'languagemodels?servingMode=serverless'].map((q) => cpPages(cp, q, 'listing the models')))).flat();
+        const found = [...new Set(rows.filter((m) => m?.modelConfig?.cloudConfig?.region?.name === region && m.network?.endpoint)
+          .map((m) => String(m.network.endpoint).replace(/\/+$/, '')).map((e) => (/^https?:\/\//.test(e) ? e : `https://${e}`)))]
+          .filter((e) => OPTIONS.aigwUrl[1].test(e));
+        if (found.length === 1) [url] = found;
+        else if (found.length) notes.push(`Capella names ${found.length} gateway endpoints in ${region} (${found.join(', ')}): the Gateway URL was left as it is.`);
+        else notes.push(`Capella gives no gateway endpoint in ${region || 'this region'} yet: the Gateway URL was left as it is.`);
+      } catch (err) {
+        notes.push(`The gateway URL was not looked up: ${err.message}`);
+      }
+    }
+
+    const prefix = envPrefix(name);
+    const updates = new Map();
+    if (instance && instance !== v.aigwInstance) updates.set(`${prefix}_AIGW_INSTANCE`, instance);
+    const oldUrl = (v.aigwUrl || '').replace(/\/+$/, '');
+    if (url && url !== oldUrl) {
+      updates.set(`${prefix}_AIGW_URL`, url);
+      if (oldUrl) notes.push(`The gateway URL was ${oldUrl} before.`);
+    }
+    if (region && !v.region) updates.set(`${prefix}_REGION`, region);
+    // A gateway that had no config: name the new file, unless it is found in the config folder anyway.
+    if (!own && !sandboxList(readEnv()).find((s) => s.name === name)?.values.config) updates.set(`${prefix}_CONFIG`, file);
+    if (updates.size) writeEnvUpdates(updates, `${prefix}_`, `${name}: refreshed from the UI`);
+    return {
+      name, file, instance, region, url, notes, saved: [...updates.keys()],
+      upToDate: /already up to date/.test(saidConfig), source: saidConfig.replace(/^PASS config:\s*/, ''),
+    };
   } finally {
     adding.delete(key);
   }
@@ -2638,6 +2728,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJson(req, MAX_CONFIG_BODY);
       return send(res, 200, body.from ? await addFetchedSandbox(body) : addSandbox(body));
+    } catch (err) {
+      return send(res, err.status || 400, { error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/config/refresh') {
+    try {
+      return send(res, 200, await refreshConfig(await readJson(req)));
     } catch (err) {
       return send(res, err.status || 400, { error: err.message });
     }
