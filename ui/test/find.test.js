@@ -61,7 +61,16 @@ case "$1 $2" in
     [ "$(cat '${awsMode}' 2>/dev/null)" = "none" ] && exit 0
     only=$(cat "$(dirname "$0")/aws.only" 2>/dev/null)
     [ -n "$only" ] && [ "$only" != "$region" ] && exit 0
-    printf 'i-0123456789abcdef0\\tcapella-ai-gateway-%s\\tgw.%s.example.test\\t10.0.0.5\\tt3.large\\t2026-01-01T00:00:00+00:00\\n' "$region" "$region" ;;
+    inst=$(cat "$(dirname "$0")/aws.instance" 2>/dev/null)
+    printf '%s\\tcapella-ai-gateway-%s\\tgw.%s.example.test\\t10.0.0.5\\tt3.large\\t2026-01-01T00:00:00+00:00\\n' "\${inst:-i-0123456789abcdef0}" "$region" "$region"
+    # "two": a second gateway of the same tenant in the region
+    [ "$(cat '${awsMode}' 2>/dev/null)" = "two" ] && printf 'i-0aaaaaaaaaaaaaaa2\\tcapella-ai-gateway-b-%s\\t-\\t10.0.0.6\\tt3.large\\t2026-01-02T00:00:00+00:00\\n' "$region"
+    exit 0 ;;
+  # The config fetch: the gateway's user data names the secret its config is in.
+  "ec2 describe-instance-attribute")
+    printf '{"tenantId":"${ORG}","region":"%s","api":"","aigwConfigKey":"cfg-key"}' "$region" | base64 | tr -d '\\n' ;;
+  "secretsmanager get-secret-value")
+    cat '${path.join(dir, 'secret.json')}' ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
@@ -422,4 +431,140 @@ test('deploy: a refused sign-in and a refusal by the control plane are reported 
   for (const r of [login, post]) assert.doesNotMatch(JSON.stringify(r.data), /secret/);
   const shown = await deploy('/api/cp/deploy', want());
   assert.doesNotMatch(JSON.stringify(shown.data), /secret|test-jwt/); // nor in the request shown
+});
+
+// ---- Refresh on the Config tab: POST /api/config/refresh, and what adding a gateway saves ----
+
+const envText = () => fs.readFileSync(path.join(dir, '.env'), 'utf8');
+const gatewayConfig = (status) => JSON.stringify({ modelConfig: { models: [{ modelName: 'amazon.titan-embed-text-v2:0', status }] } });
+const post = async (route, body) => {
+  const resp = await fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return { status: resp.status, data: await resp.json() };
+};
+// The stub aws: which instance it has, how many gateways, and the config in the secret.
+function awsHas({ instance = '', mode = 'ok', status = 'deploying' } = {}) {
+  fs.writeFileSync(path.join(dir, 'bin', 'aws.instance'), instance);
+  fs.rmSync(path.join(dir, 'bin', 'aws.only'), { force: true });
+  fs.writeFileSync(awsMode, mode);
+  fs.writeFileSync(path.join(dir, 'secret.json'), gatewayConfig(status));
+  fs.rmSync(awsLog, { force: true });
+}
+const configFile = (name) => path.join(dir, 'configs', `${name}.config.json`);
+const statusIn = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).modelConfig.models[0].status;
+
+test('adding a gateway with a fetched config saves the instance picked and the endpoint Capella gave', async () => {
+  awsHas();
+  const r = await post('/api/sandboxes', { name: 'rf-one', environment: 'sandbox', from: ORG, gatewayRegion: 'us-east-1', gatewayInstance: 'i-0123456789abcdef0',
+    cpUrl, cpUser: 'me@example.test', aigwUrl: 'https://gw.first.example.test' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.match(envText(), /^RF_ONE_AIGW_INSTANCE=i-0123456789abcdef0$/m);
+  assert.match(envText(), /^RF_ONE_AIGW_URL=https:\/\/gw\.first\.example\.test$/m);
+  assert.equal(statusIn(configFile('rf-one')), 'deploying');
+  // An endpoint that is not a plain URL is left out; the gateway is still added.
+  const odd = await post('/api/sandboxes', { name: 'rf-odd', environment: 'sandbox', from: ORG, gatewayRegion: 'us-east-1', gatewayInstance: 'i-0123456789abcdef0', aigwUrl: 'https://gw.example.test/some/path' });
+  assert.equal(odd.status, 200, JSON.stringify(odd.data));
+  assert.doesNotMatch(envText(), /^RF_ODD_AIGW_URL=/m);
+  assert.match(envText(), /^RF_ODD_AIGW_INSTANCE=i-0123456789abcdef0$/m);
+});
+
+test('refresh: the config is fetched again, and the new instance and Capella endpoint are saved', async () => {
+  // Since the gateway was added: the model became healthy, the node was replaced, and Capella
+  // has an endpoint for the region, on a serverless model (a listing of its own).
+  awsHas({ instance: 'i-0fedcba9876543210', status: 'healthy' });
+  models = [];
+  refuse = false;
+  deployed = [{ data: { id: 'id-titan', name: 'titan', modelConfig: { modelName: 'amazon.titan-embed-text-v2:0', status: 'healthy', cloudConfig: { region: { name: 'us-east-1' } } }, network: { endpoint: 'gw.new.example.test/' } } },
+    { data: { id: 'id-other', modelConfig: { cloudConfig: { region: { name: 'us-west-2' } } }, network: { endpoint: 'https://gw.west.example.test' } } }];
+  const r = await post('/api/config/refresh', { sandbox: 'rf-one', cpPassword: 'pw-Zx9!q' });
+  deployed = null;
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.upToDate, false);
+  assert.equal(r.data.instance, 'i-0fedcba9876543210');
+  assert.equal(r.data.url, 'https://gw.new.example.test');
+  assert.deepEqual(r.data.saved.sort(), ['RF_ONE_AIGW_INSTANCE', 'RF_ONE_AIGW_URL']);
+  assert.match(r.data.notes.join(' '), /was https:\/\/gw\.first\.example\.test before/);
+  assert.equal(statusIn(configFile('rf-one')), 'healthy');
+  assert.equal(statusIn(`${configFile('rf-one')}.prev`), 'deploying'); // the earlier config is kept
+  assert.match(envText(), /^RF_ONE_AIGW_INSTANCE=i-0fedcba9876543210$/m);
+  assert.match(envText(), /^RF_ONE_AIGW_URL=https:\/\/gw\.new\.example\.test$/m);
+  assert.equal(envText().match(/^RF_ONE_AIGW_(INSTANCE|URL)=/mg).length, 2); // replaced in place, not added twice
+  assert.ok(!JSON.stringify(r.data).includes('pw-Zx9!q') && !envText().includes('pw-Zx9!q'));
+  const listed = (await (await fetch(`${base}/api/sandboxes`)).json()).sandboxes.find((s) => s.name === 'rf-one');
+  assert.equal(listed.values.aigwInstance, 'i-0fedcba9876543210');
+  assert.equal(listed.values.aigwUrl, 'https://gw.new.example.test');
+});
+
+test('refresh without a Capella password: config and instance are refreshed, the URL is left alone and the answer says why', async () => {
+  awsHas({ instance: 'i-0fedcba9876543210', status: 'healthy' });
+  const r = await post('/api/config/refresh', { sandbox: 'rf-one' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.upToDate, true);
+  assert.equal(r.data.url, '');
+  assert.deepEqual(r.data.saved, []);
+  assert.match(r.data.notes.join(' '), /not looked up: Capella needs the Capella password/);
+  assert.match(envText(), /^RF_ONE_AIGW_URL=https:\/\/gw\.new\.example\.test$/m);
+  // A refused sign-in and a region without an endpoint are notes too, not failures.
+  refuse = true;
+  const refusedLogin = await post('/api/config/refresh', { sandbox: 'rf-one', cpPassword: 'pw-Zx9!q' });
+  refuse = false;
+  assert.equal(refusedLogin.status, 200);
+  assert.match(refusedLogin.data.notes.join(' '), /not looked up: Capella login as me@example\.test failed/);
+  models = [];
+  const none = await post('/api/config/refresh', { sandbox: 'rf-one', cpPassword: 'pw-Zx9!q' });
+  assert.match(none.data.notes.join(' '), /no gateway endpoint in us-east-1 yet/);
+  assert.match(envText(), /^RF_ONE_AIGW_URL=https:\/\/gw\.new\.example\.test$/m);
+});
+
+test('refresh with two gateways of the tenant in the region: the saved instance is the one fetched from', async () => {
+  awsHas({ instance: 'i-0fedcba9876543210', mode: 'two', status: 'healthy' });
+  const r = await post('/api/config/refresh', { sandbox: 'rf-one' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.instance, 'i-0fedcba9876543210');
+  // Without a saved instance there is nothing to choose by.
+  const odd = await post('/api/sandboxes/save', { sandbox: 'rf-odd', values: { aigwInstance: '' } });
+  assert.equal(odd.status, 200, JSON.stringify(odd.data));
+  const unsure = await post('/api/config/refresh', { sandbox: 'rf-odd' });
+  assert.equal(unsure.status, 400);
+  assert.match(unsure.data.error, /several AI gateways carry this tenant id/);
+});
+
+test('refresh is refused for Stage, for an unknown gateway and without a tenant id, before AWS is asked', async () => {
+  awsHas();
+  const stage = await post('/api/sandboxes', { name: 'rf-stage', environment: 'stage', tenantId: ORG, region: 'us-east-1', configJson: gatewayConfig('healthy') });
+  assert.equal(stage.status, 200, JSON.stringify(stage.data));
+  const bare = await post('/api/sandboxes', { name: 'rf-bare', environment: 'sandbox' });
+  assert.equal(bare.status, 200, JSON.stringify(bare.data));
+  fs.rmSync(awsLog, { force: true });
+  const refusedStage = await post('/api/config/refresh', { sandbox: 'rf-stage' });
+  assert.equal(refusedStage.status, 400);
+  assert.match(refusedStage.data.error, /Stage gives no access to its nodes/);
+  assert.equal((await post('/api/config/refresh', { sandbox: 'nobody' })).status, 404);
+  assert.equal((await post('/api/config/refresh', { sandbox: '../etc' })).status, 404);
+  const noTenant = await post('/api/config/refresh', { sandbox: 'rf-bare' });
+  assert.equal(noTenant.status, 400);
+  assert.match(noTenant.data.error, /tenant id/);
+  assert.ok(!fs.existsSync(awsLog), 'AWS was asked');
+  assert.equal(statusIn(configFile('rf-stage')), 'healthy');
+});
+
+test('refresh writes the gateway\'s own config file, also outside the config folder, and refuses a file it could not name', async () => {
+  awsHas({ status: 'healthy' });
+  fs.mkdirSync(path.join(dir, 'elsewhere'), { recursive: true });
+  const own = path.join(dir, 'elsewhere', 'mine.config.json');
+  const plain = path.join(dir, 'elsewhere', 'gateway.json');
+  for (const f of [own, plain]) fs.writeFileSync(f, gatewayConfig('deploying'));
+  for (const [name, configPath] of [['rf-path', own], ['rf-plain', plain]]) {
+    const added = await post('/api/sandboxes', { name, environment: 'sandbox', tenantId: ORG, region: 'us-east-1', configPath });
+    assert.equal(added.status, 200, JSON.stringify(added.data));
+  }
+  const r = await post('/api/config/refresh', { sandbox: 'rf-path' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.file, own);
+  assert.equal(statusIn(own), 'healthy');
+  assert.ok(!fs.existsSync(configFile('rf-path')) && !fs.existsSync(configFile('mine')), 'a second config file was written');
+  assert.doesNotMatch(envText(), /^RF_PATH_CONFIG=.*\n(.*\n)*RF_PATH_CONFIG=/m);
+  const refused = await post('/api/config/refresh', { sandbox: 'rf-plain' });
+  assert.equal(refused.status, 400);
+  assert.match(refused.data.error, /named <name>\.config\.json/);
+  assert.equal(statusIn(plain), 'deploying');
 });

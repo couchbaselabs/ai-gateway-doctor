@@ -260,8 +260,96 @@ async function loadConfig() {
   const data = await resp.json();
   if (configLoadedFor !== key) return; // a newer request is on its way
   configData = resp.ok ? data : null;
-  $('config-view').replaceChildren(...(resp.ok ? renderConfig(data) : [el('p', { class: 'empty' }, data.error)]));
+  // A gateway without a config yet can fetch one here too.
+  $('config-view').replaceChildren(...(resp.ok ? renderConfig(data)
+    : [el('p', { class: 'empty' }, data.error), el('div', { class: 'config-actions' }, refreshButton()), refreshLine()].filter(Boolean)));
   fillPlayModels();
+}
+
+// ---------- refresh the config (Config tab) ----------
+
+let refreshNote = null; // { sandbox, text, error }: what the last refresh said, shown until another gateway is picked
+let refreshing = ''; // the gateway being refreshed
+
+// refreshButton: for a listed gateway whose nodes can be reached (the server refuses the rest).
+function refreshButton() {
+  if (!current() || !currentEnv().nodeAccess) return null;
+  const busy = refreshing === selected;
+  const button = el('button', { type: 'button', class: 'small-btn', id: 'config-refresh',
+    title: 'Fetch the config again from AWS, and save the gateway instance id and URL to .env' }, busy ? 'Refreshing…' : 'Refresh');
+  button.disabled = busy;
+  button.addEventListener('click', refreshConfig);
+  return button;
+}
+
+function refreshLine() {
+  if (!refreshNote || refreshNote.sandbox !== selected) return null;
+  return el('p', { class: refreshNote.error ? 'hint error-text' : 'hint', id: 'config-refresh-msg' }, refreshNote.text);
+}
+
+// showConfigAgain: draw the Config tab again from the file (or from what is already loaded).
+function showConfigAgain(reload) {
+  if (reload) configLoadedFor = null;
+  if (tab !== 'config' && tab !== 'playground') return;
+  if (reload) loadConfig();
+  else if (configData) $('config-view').replaceChildren(...renderConfig(configData));
+  else {
+    configLoadedFor = null;
+    loadConfig();
+  }
+}
+
+// refreshConfig: the server fetches the config again and writes the gateway instance id and
+// URL to .env; the form and the Config tab then show what .env and the file hold now.
+async function refreshConfig() {
+  const sb = current();
+  if (!sb || refreshing) return;
+  const name = sb.name;
+  // The refresh writes the gateway's saved config file: an unsaved path in the form names another.
+  if (form.elements.config.value.trim() !== (sb.values.config || '')) {
+    refreshNote = { sandbox: name, error: true, text: 'The Config file in the form is not the one saved in .env: press "Save to .env" (or Reset), then refresh.' };
+    showConfigAgain(false);
+    return;
+  }
+  refreshing = name;
+  refreshNote = { sandbox: name, text: 'Fetching the config from AWS and asking Capella for the gateway URL…' };
+  showConfigAgain(false);
+  let resp; let data;
+  try {
+    resp = await fetch('/api/config/refresh', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sandbox: name, cpUser: form.elements.cpUser.value.trim(), cpPassword: form.elements.cpPassword.value }),
+    });
+    data = await resp.json();
+  } catch (err) {
+    data = { error: err.message };
+  }
+  refreshing = '';
+  if (!resp?.ok) {
+    refreshNote = { sandbox: name, error: true, text: `Refresh failed: ${data.error || 'no answer from the server'}` };
+    if (selected === name) showConfigAgain(false);
+    return;
+  }
+  refreshNote = { sandbox: name, text: [
+    data.upToDate ? 'The config has not changed.' : 'Config fetched again.',
+    data.instance ? `Gateway instance ${data.instance}.` : '',
+    data.url ? `Gateway URL ${data.url}.` : '',
+    data.saved.length ? `Saved to .env: ${data.saved.join(', ')}.` : 'Nothing new to save to .env.',
+    ...data.notes,
+  ].filter(Boolean).join(' ') };
+  // .env holds these two now: an edit of them kept in the browser would hide the new values.
+  const all = edits();
+  if (all[name]) {
+    for (const f of ['aigwInstance', 'aigwUrl', 'region', 'config']) delete all[name][f];
+    if (!Object.keys(all[name]).length) delete all[name];
+    localStorage.setItem(EDITS_KEY, JSON.stringify(all));
+  }
+  await loadSandboxes();
+  if (selected !== name) return;
+  const values = current()?.values || {};
+  for (const f of ['aigwInstance', 'aigwUrl', 'region', 'config']) if (values[f] && !edits()[name]?.[f]) form.elements[f].value = values[f];
+  updateEditButtons();
+  showConfigAgain(true);
 }
 
 let configData = null;
@@ -334,7 +422,8 @@ function renderConfig(c) {
     el('div', {}, el('strong', {}, c.file.split('/').pop()), ' ',
       el('span', { class: 'muted' }, `· modified ${new Date(c.modifiedAt).toLocaleString()}`)),
     el('div', { class: 'config-actions' },
-      el('span', { class: 'muted' }, `${c.models.length} models · ${chat} chat · cache testable on ${tested}`), rawBtn, fmBtn));
+      el('span', { class: 'muted' }, `${c.models.length} models · ${chat} chat · cache testable on ${tested}`), refreshButton(), rawBtn, fmBtn));
+  const refreshed = refreshLine();
 
   const store = el('article', { class: 'step info' },
     el('header', {}, el('h3', {}, 'Cache store')),
@@ -397,7 +486,7 @@ function renderConfig(c) {
   const models = el('article', { class: 'step info' },
     el('header', {}, el('h3', {}, `Models (${c.models.length})`)),
     el('div', { class: 'model-cards' }, cards));
-  return [head, rawBox, store, controls, models].filter(Boolean);
+  return [head, refreshed, rawBox, store, controls, models].filter(Boolean);
 }
 
 // ---------- Couchbase console (middle pane) ----------
@@ -1539,7 +1628,8 @@ addForm.addEventListener('submit', async (e) => {
     }
     const g = foundGateways[Number($('add-gateway').value)];
     readFields();
-    Object.assign(body, { from, gatewayRegion: g.region, gatewayInstance: g.instance, region: g.region });
+    // The endpoint Capella gave for the gateway's region is saved as its Gateway URL.
+    Object.assign(body, { from, gatewayRegion: g.region, gatewayInstance: g.instance, region: g.region, aigwUrl: g.endpoint || '' });
     $('add-error').textContent = 'Fetching the config…';
   } else if (source === 'later') {
     // No config yet; the sandbox is saved by name.
